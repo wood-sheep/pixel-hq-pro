@@ -9,7 +9,7 @@ Windows 修复（含实机反馈）：
 - Windows 安装支持（Git Bash）：自动发现默认安装目录下的 `herdr-app` / `hc` / `herdr-chat`，优先使用可用的 `python` 避开 Microsoft Store 的 `python3` 占位程序，并调用 `install-autostart.ps1` 安装/重启 `HerdrChineseWatcher` 汉化守护（重装不重复驻留）
 - AgentTrail：按实际渲染主题的 `canvas` 亮度选择深/浅色板，不再使用仅代表系统外观的 `settings().dark`，修复 Windows 浅色模式下 Pixel HQ 深色主题里的 Map 整块变白（Agenttrail Map 仍保留在包里；它因 `mod.json` 的 `place: right` 会在安装后自动出现在右侧，不需要就把 `mods/agenttrail` 删掉或隐藏该栏）
 - README 增加 Windows 安装注意事项：Git Bash 入口、Python/Node、Chat 路径、汉化守护日志、首次启动 `*-edited` 行为及深色主题外观设置
-
+- README 新增「界面截图」：Pixel HQ Plus 总览、Qwen Code 在 herdr-chat 中的真实对话（Markdown 表格、代码块、执行过程胶囊）、中文外观设置页，截图资源位于 `docs/screenshots/`
 
 ## v1.0.0 — 2026-12-29
 

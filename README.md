@@ -4,6 +4,33 @@
 
 > 非官方整合包：不包含也不修改 Herdr 本体，全部是配置目录（`~/.config/herdr-app`）里的 `mods/`、`themes/`、`layouts/`、`pond-*` 资源。
 
+## 界面截图
+
+以下是在 Windows + Herdr app 0.1.21 / herdr-core 0.1.23 上的实拍。演示工作区为公开仓库 `pixel-hq-pro`；对话通过 `herdr-chat` 驱动本机的 Qwen Code（模型 `local-qwen/local/bench`）。
+
+### Pixel HQ Plus 总览
+
+![Pixel HQ Plus 总览：像素工位、工程楼层、herdr-chat 与 AgentTrail](docs/screenshots/01-overview.png)
+
+左侧是 Pixel HQ 的工程楼层：当前在岗的 Qwen Code / Qwen Chat 以像素员工显示，空闲与交付状态实时变化；中间是深色 `pixel-hq-plus` 主题下的 `herdr-chat`；右侧 `agenttrail` 根据公开仓库的 Git 历史推断出 Repo root、mods 目录与提交卡片；底部为 `herdr-line` 状态栏。
+
+### Herdr Chat × Qwen Code：Markdown 表格、代码块与执行过程
+
+![Herdr Chat 中的 Qwen Code 对话：折叠思考、执行过程胶囊、自绘表格与 Python 代码块](docs/screenshots/02-herdr-chat-qwen.png)
+
+这是同一段对话的聊天区特写。两条真实消息展示：
+
+- 轮次分隔与消息头（模型标记、时间、`local-qwen/local/bench · 25s` 耗时）
+- 可折叠的 `Thought for 3s` 与「执行过程」胶囊（4 次工具调用、耗时与完成勾）
+- 自绘 Markdown 表格与语法高亮代码块，右上角带一键复制
+- 底部 Herdr Line 状态栏显示当前 agent、仓库分支与 `herdr-line` 入口
+
+### 中文界面与外观设置
+
+![Herdr 外观设置：中文界面、布局选择与 Pixel HQ Plus 主题](docs/screenshots/03-settings-zh-theme.png)
+
+Windows 上由 `herdr-app-zh` 实装的汉化界面：设置侧栏（外观/机器/提醒/更新/隐私）、主题区与选项已中文化（部分上游新增文案仍保留英文）。可以直接在设置里切换 `pixel-hq-plus`、`pixel-hq`、Graphite、Ink、Moss、Atom One Dark、Paper 等外观。
+
 ## 一键安装
 
 macOS / Linux（需要已装 Herdr，命令行有 `herdr-app`）：
