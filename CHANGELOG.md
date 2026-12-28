@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布（main）
+
+- docs：按 v1.0.2 实机画面重新拍摄并替换 `docs/screenshots/` 三张界面截图：总览、Qwen Code 在 herdr-chat 中的完整两轮对话（Markdown 表格、Python 代码块、5 次工具调用的执行过程）、汉化外观设置；README 说明同步改为移除 AgentTrail 右栏后的全宽工作区
+
 ## v1.0.2 — 2026-12-29
 
 - 从包里移除 **Agenttrail Map**（`mods/agenttrail`）：它的 `mod.json` 声明 `place: right`，Herdr 第一次见到就会在布局右侧自动加一栏；主题不需要它。安装脚本遇到旧版残留会把它挪进本次备份（`backups/pixel-hq-pro-<时间>/retired/agenttrail`），并用干净的 `pixel-hq-plus` 布局覆盖，右侧 Map 栏随之消失

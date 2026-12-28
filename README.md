@@ -6,24 +6,24 @@
 
 ## 界面截图
 
-以下是在 Windows + Herdr app 0.1.21 / herdr-core 0.1.23 上的实拍。演示工作区为公开仓库 `pixel-hq-pro`；对话通过 `herdr-chat` 驱动本机的 Qwen Code（模型 `local-qwen/local/bench`）。
+以下是在 Windows + Herdr app 0.1.21 / herdr-core 0.1.23、Pixel HQ Pro **v1.0.2** 上的实拍。演示工作区为公开仓库 `pixel-hq-pro`；对话通过 `herdr-chat` 驱动本机的 Qwen Code（本地 `local-qwen/local/bench` 模型）。
+
+> v1.0.2 起 `agenttrail`（Agenttrail Map）已从主题包移除，所以下面右侧不再有旧版截图里的 Map 侧栏，工作区是完整的全宽 Chat。
 
 ### Pixel HQ Plus 总览
 
-![Pixel HQ Plus 总览：像素工位、工程楼层、herdr-chat 与 AgentTrail](docs/screenshots/01-overview.png)
+![Pixel HQ Plus v1.0.2 总览：像素工位、工程楼层与全宽 herdr-chat](docs/screenshots/01-overview.png)
 
-左侧是 Pixel HQ 的工程楼层：当前在岗的 Qwen Code / Qwen Chat 以像素员工显示，空闲与交付状态实时变化；中间是深色 `pixel-hq-plus` 主题下的 `herdr-chat`；右侧 `agenttrail` 根据公开仓库的 Git 历史推断出 Repo root、mods 目录与提交卡片；底部为 `herdr-line` 状态栏。
-
-> 截图右侧的 `agenttrail`（Agenttrail Map）已从 v1.0.2 起移出主题包（它的 `place: right` 会在安装后自动占一栏）；上方是移除前的画面。
+左侧是 Pixel HQ 的工程楼层与「本机线路」：当前在岗的 Qwen Chat 以像素员工显示，空闲、工作与交付状态实时变化；中间是深色 `pixel-hq-plus` 主题下占满工作区的 `herdr-chat`；底部为 `herdr-line` 状态栏。v1.0.2 移除了会占右侧栏的 AgentTrail Map，画面里不再有那块侧栏。
 
 ### Herdr Chat × Qwen Code：Markdown 表格、代码块与执行过程
 
 ![Herdr Chat 中的 Qwen Code 对话：折叠思考、执行过程胶囊、自绘表格与 Python 代码块](docs/screenshots/02-herdr-chat-qwen.png)
 
-这是同一段对话的聊天区特写。两条真实消息展示：
+这是同一段对话的聊天区特写（不含左侧像素侧栏）。两条真实消息展示：
 
-- 轮次分隔与消息头（模型标记、时间、`local-qwen/local/bench · 25s` 耗时）
-- 可折叠的 `Thought for 3s` 与「执行过程」胶囊（4 次工具调用、耗时与完成勾）
+- 轮次分隔与消息头（模型标记、时间、`local-qwen/local/bench` 与每轮耗时）
+- 可折叠的 `Thought for …` 与「执行过程」胶囊（第二轮完成时显示 5 次工具调用、31s 与完成勾）
 - 自绘 Markdown 表格与语法高亮代码块，右上角带一键复制
 - 底部 Herdr Line 状态栏显示当前 agent、仓库分支与 `herdr-line` 入口
 
