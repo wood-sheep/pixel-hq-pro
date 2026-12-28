@@ -1,0 +1,303 @@
+// Director: the words each engine uses for its own settings, and small formatters for the headers.
+import { agentIdentity } from "./director.js";
+
+export function engineTint(key, t) {
+  return agentIdentity(t, key).color;
+}
+
+export function engineReview(engine) {
+  const tip = engine === "codex"
+    ? "Codex 会评审请求。工作区外写入可能需要批准。"
+    : "Claude 会评审工具调用。项目外访问可能需要批准。";
+  return { label: "引擎评审", tip, danger: false };
+}
+
+// Keep every real ID addressable, including saved values and pins. Only collapse rows
+// when both the ID stem and the visible name agree, and the CLI knows the level.
+function groupVariants(rows, order, defaultId, pinned) {
+  const groups = new Map();
+  for (const { id, label } of rows.values()) {
+    const match = /^(.+) \(([^()]+)\)$/.exec(label);
+    const level = match?.[2].toLowerCase();
+    if (!order.includes(level) || !id.endsWith("-" + level)) continue;
+    const stem = id.slice(0, -level.length - 1);
+    if (!stem) continue;
+    const key = JSON.stringify([stem, match[1]]);
+    const group = groups.get(key) || { stem, label: match[1], variants: new Map() };
+    group.variants.set(level, id);
+    groups.set(key, group);
+  }
+  for (const { stem, label, variants } of groups.values()) {
+    const ids = [...variants.values()];
+    const efforts = order.filter(e => variants.has(e));
+    const bare = rows.get(stem)?.label === label ? stem : "";
+    const id = bare || pinned.find(p => ids.includes(p)) || (ids.includes(defaultId) && defaultId) || ids[0];
+    const row = { id, label, variants, efforts, bare };
+    if (bare) rows.set(bare, row);
+    for (const [level, value] of variants) {
+      // A single fixed variant keeps its original name in the menu.
+      rows.set(value, { ...row, label: !bare && ids.length === 1 ? rows.get(value).label : label, level });
+    }
+  }
+}
+
+// Settings reads a projection of the draft. Only an explicit choice writes back to it.
+export function modelPicker(engine, draft, catalog, defaults, pinned, savedId) {
+  const agy = engine === "agy", rows = new Map(catalog.models.map(m => [m.id, m]));
+  // The defaults lookup can precede the first agy catalog refresh and only know a label.
+  const defaultId = agy && !rows.has(defaults.modelId)
+    ? catalog.models.find(m => m.label === defaults.model)?.id : defaults.modelId;
+  if (agy) groupVariants(rows, catalog.efforts, defaultId, pinned);
+  const menuId = id => rows.get(id)?.id || id;
+  const ids = new Set([...pinned, ...rows.keys(), draft.model].filter(Boolean).map(menuId));
+  // Hide only menu entries. Default still needs the exact model's effort and permission settings.
+  const fixedIds = new Set();
+  if (engine === "claude") {
+    for (const { target } of rows.values()) {
+      if (!target || rows.get(target)?.target) continue;
+      if (target === draft.model || target === savedId || pinned.includes(target)) fixedIds.add(target);
+      else ids.delete(target);
+    }
+  }
+  const current = menuId(draft.model);
+  const selected = rows.get(draft.model || defaultId);
+  const levelsFor = row => Array.isArray(row?.efforts) ? row.efforts : catalog.efforts;
+  const levels = levelsFor(selected);
+  const level = (draft.model && selected?.level) || draft.effort;
+  let fallback = defaults.effort;
+  if (agy && draft.model) {
+    if (!selected?.variants || selected.bare) fallback = "";
+  } else if (defaults.effortSource !== "config") {
+    if (draft.model && draft.model !== defaultId && defaults.effortSource === "last_session") fallback = "";
+    fallback = selected?.default_effort || fallback;
+  }
+  if (selected && !levels.includes(fallback)) fallback = "";
+
+  function chooseModel(value) {
+    if (current === value) return;
+    const next = rows.get(value || defaultId);
+    const keep = catalog.loading || levelsFor(next).includes(level);
+    draft.model = (value && keep && next?.variants?.get(level)) || value;
+    draft.effort = keep && !(value && next?.variants) ? level : "";
+  }
+  function chooseEffort(value) {
+    if (!selected?.variants) {
+      draft.effort = value;
+      return;
+    }
+    // Never invent a bare ID. Without one, Default hands both choices back to agy.
+    draft.model = value ? selected.variants.get(value) : draft.model && selected.bare;
+    draft.effort = "";
+  }
+  return { rows, ids, fixedIds, current, selected, levels, level, fallback, chooseModel, chooseEffort };
+}
+
+// Claude Code permission modes (`permissionMode` in its transcript): [label, tooltip].
+export const PERMISSION = {
+  default: ["默认权限", "编辑与命令前询问"],
+  acceptEdits: ["接受编辑", "改文件不询问;命令前询问"],
+  plan: ["Plan 模式", "只读:只规划不编辑"],
+  auto: ["引擎评审", engineReview("claude").tip],
+  bypassPermissions: ["绕过权限", "--dangerously-skip-permissions: acts without asking"],
+  dontAsk: ["不再询问", "拒绝未预批的任何操作"],
+};
+
+// {label, tip, danger} of a Claude Code permission mode (raw string from director-status).
+export function claudePermission(mode) {
+  const p = PERMISSION[mode];
+  if (p) return { label: p[0], tip: p[1], danger: mode === "bypassPermissions" };
+  return { label: String(mode), tip: "权限模式", danger: false };
+}
+
+// Codex access preset from its approval policy and sandbox (turn_context of the rollout).
+export function codexAccess(approval, sandbox) {
+  if (approval === "never" && sandbox === "danger-full-access") {
+    return { label: "完全访问", tip: "--dangerously-bypass-approvals-and-sandbox: no approvals, no sandbox", danger: true };
+  }
+  if (approval === "on-request" && sandbox === "workspace-write") {
+    return { label: "自动", tip: "批准:按需 · 沙箱:工作区可写", danger: false };
+  }
+  if (approval === "on-request" && sandbox === "read-only") {
+    return { label: "只读", tip: "批准:按需 · 沙箱:只读", danger: false };
+  }
+  const text = `Approvals: ${approval || "?"} · Sandbox: ${sandbox || "?"}`;
+  return { label: text, tip: text, danger: sandbox === "danger-full-access" };
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const pad = (n) => String(n).padStart(2, "0");
+
+// "14:05" when the reset is today, else "Dec 8 14:05" (local time, 24 h).
+export function fmtReset(epochSec, now = Date.now()) {
+  if (epochSec == null || !Number.isFinite(Number(epochSec))) return null;
+  const d = new Date(Number(epochSec) * 1000), n = new Date(now);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const same = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+  return same ? hm : `${MONTHS[d.getMonth()]} ${d.getDate()} ${hm}`;
+}
+
+// Token counts: "950", "92k", "1.2M", "1M" (no trailing ".0").
+export function tok(n) {
+  if (n == null || !Number.isFinite(Number(n))) return "?";
+  const v = Number(n);
+  if (v >= 1e6) return `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1).replace(/\.0$/, "")}M`;
+  if (v >= 1e3) return `${Math.round(v / 1e3)}k`;
+  return String(Math.round(v));
+}
+
+// "now", "5 分钟前", "2 小时前", "3 天前" (ms timestamps).
+export function ago(ms, now = Date.now()) {
+  if (ms == null || !Number.isFinite(Number(ms))) return null;
+  const s = Math.max(0, Math.round((now - Number(ms)) / 1000));
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+// Tooltip name of a usage limit window ("5h", "week", "本周用量", "day"…).
+export function limitTip(label) {
+  if (label === "5h") return "5 小时用量上限";
+  if (label === "week") return "每周用量上限";
+  if (label === "day") return "每日用量上限";
+  const m = /^week (.+)$/.exec(label || "");
+  if (m) return `Weekly ${m[1].charAt(0).toUpperCase()}${m[1].slice(1)} usage limit`;
+  return `${label} usage limit`;
+}
+
+// ── Plan usage words, shared by the Dev Team badge tooltips and the side panel's Plan usage card ──
+export const USAGE_HIGH = 75, USAGE_OUT = 90; // % used: "余量偏高", then "快用完了"
+// Projected % used at the reset, at the current rate: "余量偏高" from 85, "消耗很快" from 100, "余量充足" up to 60.
+export const PACE_HIGH = 85, PACE_OUT = 100, PACE_PLENTY = 60, USAGE_PLENTY = 50;
+export const PACE_MIN = 0.05; // share of the window that must be gone before its rate means anything
+
+// Window length in seconds from its label ("5h", "week", "本周用量", "day", "2d", "90m"); null when unknown.
+export function windowSeconds(label) {
+  const text = String(label ?? "");
+  if (/^week\b/.test(text)) return 7 * 86400;
+  if (text === "day") return 86400;
+  const m = /^(\d+)([mhd])$/.exec(text);
+  return m ? Number(m[1]) * { m: 60, h: 3600, d: 86400 }[m[2]] : null;
+}
+
+// What the window is called in "本周已过 31%".
+function windowNoun(label) {
+  const text = String(label ?? "");
+  if (/^week\b/.test(text)) return "week";
+  if (text === "day" || /^\d+h$/.test(text)) return text;
+  return `${text} window`;
+}
+
+// How fast a window is being used (now in ms): {used, elapsed, projected, outAt}.
+// elapsed: share of the window gone (0–1), null without a known length and a reset within it;
+// projected: % used at the reset at this rate, counting at least PACE_MIN of the window as gone;
+// outAt: epoch seconds when it would reach 100% at that same rate, only if that comes before the reset.
+export function usagePace(limit, now = Date.now()) {
+  const used = Number(limit?.percent);
+  const length = windowSeconds(limit?.label), reset = Number(limit?.resets_at);
+  const pace = { used, elapsed: null, projected: null, outAt: null };
+  if (!Number.isFinite(used) || !length || limit?.resets_at == null || !Number.isFinite(reset)) return pace;
+  const nowSec = now / 1000, left = reset - nowSec;
+  if (left > length * 1.02) return pace; // a reset further away than the window is long: not this window's
+  pace.elapsed = Math.max(0, Math.min(1, 1 - left / length));
+  // Early in a window, floor the time gone so a burst still projects (conservatively) instead of reading calm.
+  const gone = Math.max(pace.elapsed, PACE_MIN);
+  pace.projected = used / gone;
+  if (used > 0 && used < 100) {
+    const outAt = nowSec + ((100 - used) / used) * gone * length;
+    if (outAt < reset) pace.outAt = Math.round(outAt);
+  }
+  return pace;
+}
+
+// Verdict of one window: {level: "ok"|"high"|"out", label, text, rank} (rank: higher is worse).
+function windowVerdict(limit, now) {
+  const { used, projected, outAt } = usagePace(limit, now);
+  if (used >= USAGE_OUT) return { level: "out", label: "快用完了", text: "快用完了", rank: 4 };
+  if (projected != null && projected >= PACE_OUT) {
+    const at = outAt != null ? fmtReset(outAt, now) : null;
+    return { level: "high", label: "消耗很快", rank: 3,
+      text: at ? `Burning fast: out around ${at} at this pace` : "消耗很快" };
+  }
+  if (used >= USAGE_HIGH || (projected != null && projected >= PACE_HIGH)) {
+    return { level: "high", label: "余量偏高", text: "余量偏高", rank: 2 };
+  }
+  // Without a pace (no reset time, or too early in the window), the share used alone decides.
+  if (used < USAGE_PLENTY && (projected == null || projected <= PACE_PLENTY)) {
+    return { level: "ok", label: "余量充足", text: "余量充足", rank: 0 };
+  }
+  return { level: "ok", label: "正常", text: "正常", rank: 1 };
+}
+
+// Overall verdict over the windows that report a percentage, from the worst one; null when none does.
+// {level, label (short, for tight rows), text (full, names the window when several are shown), window}.
+export function usageStatus(limits, now = Date.now()) {
+  const shown = usageLimits(limits);
+  if (!shown.length) return null;
+  let worst = null, window = null;
+  for (const l of shown) {
+    const v = windowVerdict(l, now);
+    if (!worst || v.rank > worst.rank) [worst, window] = [v, l];
+  }
+  const named = shown.length > 1 && worst.rank > 0;
+  return { level: worst.level, label: worst.label, window: window.label,
+    text: named ? `${limitTitle(window)}: ${worst.text}` : worst.text };
+}
+
+// The two limits a row has room for: the first two, or the first and the worst one when it comes later.
+export function usageBars(limits, now = Date.now()) {
+  const rank = (l) => windowVerdict(l, now).rank;
+  const [first, ...rest] = usageLimits(limits);
+  if (!rest.length) return first ? [first] : [];
+  const worst = rest.reduce((a, b) => rank(b) > rank(a) ? b : a);
+  return [first, rank(worst) > Math.max(rank(first), rank(rest[0])) ? worst : rest[0]];
+}
+
+// Plain verdict text ("余量充足", "Week: Burning fast: out around Dec 21 14:00 at this pace"…); null without data.
+export function usageVerdict(limits, now = Date.now()) {
+  return usageStatus(limits, now)?.text ?? null;
+}
+
+// "ok", "high" or "out": for a window ({label, percent, resets_at}), its verdict's level, pace included
+// ("消耗很快" counts as high); for a bare percentage, the share used alone.
+export function usageLevel(limit, now = Date.now()) {
+  if (limit != null && typeof limit === "object") return windowVerdict(limit, now).level;
+  const p = Number(limit);
+  return p >= USAGE_OUT ? "out" : p >= USAGE_HIGH ? "high" : "ok";
+}
+
+// "本周已过 31%", or null when the window's length or reset is unknown.
+export function usagePaceText(limit, now = Date.now()) {
+  const { elapsed } = usagePace(limit, now);
+  return elapsed == null ? null : `${Math.round(elapsed * 100)}% of the ${windowNoun(limit.label)} gone`;
+}
+
+// Text bar of the share used: "▓▓▓░░░░░░░" for 31 % on 10 cells.
+export function usageBar(percent, cells = 10) {
+  const p = Math.max(0, Math.min(100, Number(percent) || 0));
+  const full = Math.round((p / 100) * cells);
+  return "▓".repeat(full) + "░".repeat(cells - full);
+}
+
+// Short window name: "5h", "周", "天", "本周用量"…
+export function limitName(label) {
+  const text = String(label ?? "?");
+  return /^\d/.test(text) ? text : text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// The windows that report a percentage, 5h first, then day, then week, then the others in their order.
+// `model`: the model group of a limit whose window another limit of the account also has (Antigravity).
+export function usageLimits(limits) {
+  const rank = (l) => ({ "5h": 0, day: 1, week: 2 })[l.label] ?? 3;
+  const shown = (Array.isArray(limits) ? limits : []).filter((l) => Number.isFinite(l?.percent));
+  return shown.map((l, i) => [l.group && shown.some((o) => o !== l && o.label === l.label) ? { ...l, model: l.group } : l, i])
+    .sort(([a, i], [b, j]) => rank(a) - rank(b) || i - j).map(([l]) => l);
+}
+const limitTitle = (limit) => limitName(limit.label) + (limit.model ? ` · ${limit.model}` : "");
+
+// "Week ▓▓▓▓▓▓░░░░ 58% used · 31% of the week gone · resets Dec 22 09:00".
+export function usageLine(limit, now = Date.now()) {
+  const reset = fmtReset(limit.resets_at, now), pace = usagePaceText(limit, now);
+  return `${limitTitle(limit)} ${usageBar(limit.percent)} ${Math.round(Number(limit.percent))}% used`
+    + (pace ? ` · ${pace}` : "") + (reset ? ` · resets ${reset}` : "");
+}

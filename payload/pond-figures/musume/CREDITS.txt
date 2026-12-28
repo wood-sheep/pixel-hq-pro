@@ -1,0 +1,4 @@
+AI-MuSuMe Desk Pet 桌宠精灵（BHGFPMK/AI-MuSuMe-Desk-Pet）
+Copyright (c) 2026 BHGFPMK · MIT + NO CLAUDE License (MITNC-1.0)
+来源：Resources/sprites/{claude,gpt,gemini}_{working,idle,done,low,critical,depleted}.png
+改动：透明补边成 256×256 方图以适配 Herdr 方形渲染。

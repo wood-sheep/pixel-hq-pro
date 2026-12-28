@@ -1,0 +1,840 @@
+// Director's editor: a window (overlay) opened by the Files column. Ported from an earlier editor mod.
+// openEditor(file, ctx) opens openOverlay({ kind: "window", key: "director-editor", mod: "director",
+// props: { part: "editor", file, space, folder, root } }); while it is open, later files are handed to it through
+// globalThis[Symbol.for("director.editor")] (one VM for every mod copy) instead of opening another window.
+// Ctrl+S (keys.json "mod:director", or the window's own key handler) or the button saves. writeTextFile refuses when
+// the disk changed since the read (a dev or the lead may have edited the file): Reload / Overwrite banner. Without
+// local edits the file reloads silently. Ctrl+F finds (Enter / Shift+Enter, F3 / Shift+F3, Aa = match case), Ctrl+G
+// goes to a line ("42" or "42:7"), Esc closes the bar (the bar's on_key_down: the Editor keeps its own Esc).
+// Files over 1 MB and binary files are refused: readTextFile stops at 1 MiB and saving a cut file would lose data.
+import { badge, button, smallButton, data, directorMark, initControls, releaseControls } from "./components.js";
+import { radius } from "./director.js";
+import { directorTheme } from "./theme.js";
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
+import { exec, props, readTextFile, writeTextFile, watchFolder, settings, shared, setShared, terminals, home, appHome, nextCommand, openOverlay, closeOverlay, window } from "herdr";
+import { READ, parseWorktrees, devWorktree } from "./gitstat.js";
+
+const REG = Symbol.for("director.editor");
+const WRAP = "director.editor.wrap"; // shared: soft wrap, kept across files and restarts
+const MAX_BYTES = 1000000;
+const MAX_MATCHES = 10000;
+const REVEAL = 8; // lines of context kept above and below a match or a target line
+// Grammars the built-in editor colours: python, sql, bash, json, yaml, markdown, javascript, rust, css, go, make, java,
+// c, lua, ruby (+ aliases). No hcl, toml, typescript, dockerfile, jinja, ini, xml: the closest grammar stands in.
+const LANG = { py: "python", pyi: "python", sh: "bash", bash: "bash", zsh: "bash", env: "bash", yml: "yaml", yaml: "yaml",
+  md: "markdown", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript", ts: "javascript", tsx: "javascript",
+  json: "json", jsonc: "json", tf: "ruby", tfvars: "ruby", hcl: "ruby", sql: "sql", jinja: "sql", j2: "sql", dockerfile: "bash",
+  toml: "yaml", ini: "yaml", cfg: "yaml", rs: "rust", go: "go", css: "css", html: "html", java: "java",
+  c: "c", h: "c", lua: "lua", rb: "ruby", mk: "make", makefile: "make", gitignore: "bash", dockerignore: "bash" };
+const TAB4 = new Set(["python", "rust", "go", "java", "c", "sql"]);
+// Tab inserts a tab character: Make requires it, gofmt uses it, and so does a file already indented only with tabs.
+const hardTabs = (lang, text) => lang === "make" || lang === "go" || (/^\t/m.test(text) && !/^ {2}/m.test(text));
+// Name shown in the status bar: the file's real type, not the stand-in grammar (a .tf file is not Ruby).
+const LABEL = { tf: "Terraform", tfvars: "Terraform", hcl: "HCL", ts: "TypeScript", tsx: "TypeScript", toml: "TOML", ini: "INI",
+  cfg: "INI", jinja: "Jinja", j2: "Jinja", dockerfile: "Dockerfile", env: ".env", gitignore: "gitignore", dockerignore: "dockerignore" };
+const NAME = { python: "Python", sql: "SQL", bash: "Bash", json: "JSON", yaml: "YAML", markdown: "Markdown", javascript: "JavaScript",
+  rust: "Rust", css: "CSS", go: "Go", make: "Makefile", java: "Java", c: "C", lua: "Lua", ruby: "Ruby", html: "HTML", text: "纯文本" };
+const KEYS = { "ctrl-s": "save", "cmd-s": "save", "ctrl-f": "find", "cmd-f": "find", "ctrl-g": "goto", "cmd-g": "goto",
+  f3: "find-next", "shift-f3": "find-prev" };
+const onlyCRLF = (text) => text.includes("\r\n") && !/(^|[^\r])\n/.test(text);
+const stop = (_e, cx) => cx.stop_propagation(); // a press on a control does not drag the window
+const norm = (p) => (p ?? "").replace(/\/+$/, "");
+const cut = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
+const stateOf = (t) => (typeof t?.status === "string" ? t.status : t?.status?.state) || null;
+
+// Opens a file in the editor window, or hands it to the one already open. ctx: { space, folder, root }.
+export function openEditor(file, ctx = {}) {
+  const reg = globalThis[REG];
+  if (reg?.request) { reg.request(file, ctx.root); return; }
+  openOverlay({ kind: "window", key: "director-editor", mod: "director", props: { part: "editor", file, ...ctx }, width: 1100, height: 760 });
+}
+
+// Language: extension, else file name (Dockerfile, Makefile), else shebang (scripts without an extension).
+function language(file, text) {
+  const name = file.split("/").pop().toLowerCase(), ext = name.includes(".") ? name.split(".").pop() : name;
+  if (Object.hasOwn(LANG, ext)) return LANG[ext];
+  if (name.startsWith("dockerfile")) return "bash";
+  const bang = text.startsWith("#!") ? text.slice(0, text.indexOf("\n")) : "";
+  if (/python/.test(bang)) return "python";
+  if (/\b(ba|z|da)?sh\b|env (ba)?sh|mise/.test(bang)) return "bash";
+  if (/node|bun|deno/.test(bang)) return "javascript";
+  return "text";
+}
+function label(file, lang) {
+  const name = (file || "").split("/").pop().toLowerCase(), ext = name.includes(".") ? name.split(".").pop() : name;
+  return Object.hasOwn(LABEL, ext) ? LABEL[ext] : (name.startsWith("dockerfile") ? "Dockerfile" : NAME[lang] ?? lang ?? "");
+}
+
+// Line starts (UTF-16 offsets, like selected_range) and the line of an offset, by bisection.
+function lineStarts(text) {
+  const a = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) a.push(i + 1);
+  return a;
+}
+function lineOf(starts, off) {
+  let lo = 0, hi = starts.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= off) lo = mid; else hi = mid - 1; }
+  return lo;
+}
+
+// Keep draft contents out of argv and shared storage. A fresh revision for each checkpoint
+// lets close() write immediately even if Herdr cancels an earlier task. A late cleanup
+// can only remove older revisions. Read via exec because base + text can exceed 1 MiB.
+const DRAFT = String.raw`
+import hashlib, os, stat, sys
+folder, file, action, revision = sys.argv[1:]
+os.makedirs(folder, mode=0o700, exist_ok=True)
+info = os.lstat(folder)
+if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+    sys.exit("Unsafe draft directory")
+os.chmod(folder, 0o700)
+prefix = hashlib.sha256(os.fsencode(file)).hexdigest() + "."
+latest = 0
+for name in os.listdir(folder):
+    if not name.startswith(prefix) or not name[len(prefix):].isdigit():
+        continue
+    n = int(name[len(prefix):])
+    path = os.path.join(folder, name)
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        sys.exit("Unsafe draft file")
+    if action == "load":
+        latest = max(latest, n)
+    elif n < int(revision) or (action == "clear" and n == int(revision)):
+        os.unlink(path)
+    elif n == int(revision):
+        os.chmod(path, 0o600)
+if action == "load":
+    sys.stdout.buffer.write((prefix + str(latest) + "\n").encode())
+    if latest:
+        with open(os.path.join(folder, prefix + str(latest)), "rb") as f:
+            sys.stdout.buffer.write(f.read())
+`;
+
+// Herdr saves by replacing the file: links, mode and text survive, extended attributes (Finder tags) do not.
+// Without values, print them as JSON, or nothing. With values, set them.
+const ATTRIBUTES = String.raw`
+import ctypes, errno, json, os, sys
+path, values = os.fsencode(sys.argv[1]), sys.argv[2:]
+if sys.platform == "darwin":
+    libc, size, end = ctypes.CDLL(None, use_errno=True), ctypes.c_size_t, (ctypes.c_uint32(0), ctypes.c_int(0))
+    def fetch(call, *args):
+        call.restype = ctypes.c_ssize_t
+        count = call(*args[:-1], None, size(0), *args[-1])
+        data = ctypes.create_string_buffer(max(count, 1))
+        count = call(*args[:-1], data, size(max(count, 0)), *args[-1])
+        if count < 0:
+            raise OSError(ctypes.get_errno(), "Cannot read extended attributes")
+        return data.raw[:count]
+    def names():
+        return [n for n in fetch(libc.listxattr, path, end[1:]).split(b"\0") if n]
+    def get(name):
+        return fetch(libc.getxattr, path, name, end)
+    def put(name, value):
+        if libc.setxattr(path, name, value, size(len(value)), *end):
+            raise OSError(ctypes.get_errno(), "Cannot set extended attributes")
+else:
+    def names():
+        return [os.fsencode(n) for n in os.listxattr(path)]
+    def get(name):
+        return os.getxattr(path, name)
+    def put(name, value):
+        os.setxattr(path, name, value)
+if values:
+    for name, value in json.loads(values[0]).items():
+        put(name.encode(), bytes.fromhex(value))
+else:
+    try:
+        found = names()
+    except OSError as e:
+        if e.errno != errno.ENOTSUP:
+            raise
+        found = [] # this disk has none
+    # The system manages the skipped ones itself.
+    kept = [n for n in found if not n.startswith((b"com.apple.provenance", b"system.", b"security."))]
+    if kept:
+        print(json.dumps({n.decode(): get(n).hex() for n in kept}))
+`;
+
+async function python(script, ...args) {
+  const r = await exec("python3", ["-I", "-c", script, ...args], { timeout: 5000 });
+  if (r.code !== 0) throw new Error(r.stderr?.trim().split("\n").pop() || `python3 exited with code ${r.code}`);
+  return r.stdout;
+}
+
+// As JSON, "" when there are none, null when they cannot be read.
+const readAttributes = (file) => python(ATTRIBUTES, file).then(out => out.trim(), () => null);
+
+async function loadDraft(file) {
+  const folder = `${appHome()}/data/director/drafts`;
+  const raw = await python(DRAFT, folder, file, "load", "0");
+  const header = /^([a-f0-9]{64}\.)(\d+)\n/.exec(raw);
+  if (!header) throw new Error("无法读取草稿头");
+  const revision = Number(header[2]);
+  const saved = revision ? JSON.parse(raw.slice(header[0].length)) : null;
+  if (revision && (saved?.file !== file || typeof saved.base !== "string" || typeof saved.text !== "string"))
+    throw new Error("编辑器草稿无效");
+  return { folder, prefix: header[1], file, revision, saved };
+}
+
+async function checkpoint(draft, base, text) {
+  const { folder, prefix, file } = draft;
+  if (text === base) {
+    if (draft.revision) await python(DRAFT, folder, file, "clear", String(draft.revision));
+    draft.saved = null;
+    return;
+  }
+  if (!draft.writing && draft.saved?.text === text && draft.saved.base === base) return;
+  const revision = ++draft.revision;
+  const saved = { file, base, text };
+  await writeTextFile(`${folder}/${prefix}${revision}`, JSON.stringify(saved), null);
+  await python(DRAFT, folder, file, "trim", String(revision));
+  draft.saved = saved;
+}
+
+export class EditorPart {
+  constructor(view) {
+    this.view = view;
+    this.armed = 0;
+    this.findOpen = false; this.gotoOpen = false;
+    this.matches = []; this.idx = -1; this.caseSensitive = false; this.anchor = 0;
+    this.queue = [];
+    this.starts = [0]; this.text = "";
+  }
+
+  init(cx) {
+    initControls(this, cx, ["save", "close", "recover", "discard", "reload", "force", "pend-save", "pend-drop", "pend-keep",
+      "case", "prev", "next", "find-close", "goto-close", "st-find", "st-goto", "st-wrap"].map(id => "director-editor-" + id));
+    const P = props() || {};
+    const overlay = P.overlay; // props() belongs to the calling copy: capture the id here
+    this.root = norm(P.root || P.folder || "");
+    // request(file, root) / command(name, arg): queued, then run by this view's own timer (its own cx), so another
+    // copy can call them. No cx is kept; at most 200 ms of delay.
+    this.reg = globalThis[REG] = {
+      request: (file, root) => { this.queue.push(["request", { file, root }]); },
+      close: () => overlay && closeOverlay(overlay),
+      command: (name, arg) => { this.queue.push([name, arg]); },
+    };
+    this.overlay = overlay;
+    this.findInput = InputState.new({ placeholder: "查找" });
+    this.findInput.on("change", (_e, cx) => { this.anchor = this.code?.selected_range().start ?? 0; this.search(true, cx); cx.notify(); });
+    this.findInput.on("submit", (e, cx) => { this.step(e?.shift ? -1 : 1, cx); cx.notify(); });
+    this.gotoInput = InputState.new({ placeholder: "行(或 行:列)" });
+    this.gotoInput.on("submit", (_e, cx) => { this.gotoLine(this.gotoInput.value(), cx); cx.notify(); });
+    this.open(P.file, cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (this.closed) return;
+        this.key(c, cx, "keys.json");
+        cx.notify();
+      }
+    });
+    cx.timer.every(600, (cx) => this.backup(cx));
+    // The caret raises no event: the selection is read again (a cheap local call) and the view redraws only when it
+    // moved. The same timer runs the commands queued by other copies.
+    cx.timer.every(200, (cx) => {
+      let dirty = false;
+      while (this.queue.length) { const [name, arg] = this.queue.shift(); this.command(name, arg, cx); dirty = true; }
+      if (this.code && window()?.active !== false) { // the caret cannot move while Herdr is in the background
+        if (this.nextPalette && this.nextPalette.appearance !== this.appearance) {
+          this.applyPalette(this.nextPalette);
+          dirty = true;
+        }
+        const r = this.code.selected_range();
+        if (r.start !== this.sel?.start || r.end !== this.sel?.end) { this.sel = r; dirty = true; }
+      }
+      if (dirty) cx.notify();
+    });
+  }
+
+  // A key command (keys.json or the window's key handler). Both may deliver the same press: the same command
+  // coming the other way within 250 ms is dropped.
+  key(name, cx, from) {
+    const now = Date.now();
+    if (name === this.lastKey && from !== this.lastFrom && now - this.lastKeyAt < 250) return;
+    this.lastKey = name; this.lastFrom = from; this.lastKeyAt = now;
+    this.command(name, null, cx);
+  }
+
+  command(c, arg, cx) {
+    if ((this.recovery || this.discarding) && c !== "close" && c !== "request") return;
+    if (c === "request") this.request(arg?.file, arg?.root, cx);
+    else if (c === "save") this.save(cx);
+    else if (c === "find") this.openFind(cx, arg);
+    else if (c === "find-next") { if (!this.findOpen) this.openFind(cx); else this.step(1, cx); }
+    else if (c === "find-prev") { if (!this.findOpen) this.openFind(cx); else this.step(-1, cx); }
+    else if (c === "goto") this.openGoto(cx, arg);
+    else if (c === "wrap") this.toggleWrap();
+    else if (c === "escape") this.closeBars();
+    else if (c === "close") this.closeEditor(cx); // same guard as the Close button (a second call within 3 s if modified)
+  }
+
+  // Called (through the main view's close) when the window closes: free the state and the registry.
+  async close() {
+    this.closed = true;
+    if (this.directorFocus) releaseControls(this);
+    // Herdr gives close a short, separate cleanup window. Start a fresh write here.
+    const draft = this.draft, text = this.content(), save = this.unfinished;
+    const final = draft && (this.dirty || draft.saved) && !this.recovery && !this.discarding
+      ? checkpoint(draft, this.base, text) : null;
+    if (this.reg && globalThis[REG] === this.reg) delete globalThis[REG];
+    this.gen = (this.gen ?? 0) + 1;
+    this.watch?.cancel(); this.watch = null;
+    this.code?.release(); this.code = null;
+    this.findInput?.release(); this.gotoInput?.release(); this.findInput = this.gotoInput = null;
+    if (save) await this.finish(save, draft, text, final).catch(() => {});
+    await final;
+  }
+
+  // Herdr answers nothing once the cleanup window ends (about 0.2 s), not even a task without owner. The write asked
+  // by Save still lands. This does the rest at once: the file's attributes, then the draft, which keeps only what was
+  // typed after Save.
+  async finish(save, draft, text, final) {
+    // Needed by an overwrite that was still reading the disk. Any other is refused here, as the first has landed.
+    const expected = "expected" in save ? save.expected : await readTextFile(save.file);
+    await writeTextFile(save.file, save.text, expected).catch(() => {});
+    if (await readTextFile(save.file) !== save.text) return;
+    if (save.attributes) await python(ATTRIBUTES, save.file, save.attributes).catch(() => {});
+    await final?.catch(() => {});
+    if (draft) await checkpoint(draft, save.text, text);
+  }
+
+  // A file asked for by the Files column (through the timer's queue, which redraws afterwards).
+  request(file, root, cx) {
+    if (!file) return;
+    if (file === this.file) { if (root) this.root = norm(root); return; }
+    if (this.discarding) return;
+    if (this.dirty && !this.recovery) this.pending = { file, root }; else this.open(file, cx, root);
+  }
+
+  // ── File ──
+  open(file, cx, root) {
+    this.watch?.cancel(); this.watch = null;
+    this.code?.release(); this.code = null;
+    this.gen = (this.gen ?? 0) + 1; // ends the previous follow() loop, even when the same file is reopened (Reload)
+    if (root) this.root = norm(root);
+    Object.assign(this, { file, real: null, linked: false, readonly: false, crlf: false, base: null,
+      dirty: false, conflict: false, missing: false, error: null, msg: null, pending: null, armed: 0, lang: null,
+      draft: null, draftError: null, recovery: false, saving: false, discarding: false, saveError: null,
+      unfinished: null, attributes: null, // a save not finished yet; the file's attributes when last read
+      text: "", starts: [0], sel: null, matches: [], idx: -1, findOpen: false, gotoOpen: false });
+    this.where(cx);
+    if (!file) { this.error = "无文件"; return; }
+    const gen = this.gen;
+    cx.spawn(async (cx) => {
+      try {
+        const [size, attributes] = await Promise.all([this.size(file), readAttributes(file)]);
+        if (this.gen !== gen) return;
+        this.attributes = attributes;
+        if (size === "folder") { this.error = "这是文件夹,不是文件"; return; }
+        if (size > MAX_BYTES) { this.error = "过大,此处不可编辑(超 1 MB)"; return; }
+        const disk = size === null ? null : await readTextFile(file);
+        if (this.gen !== gen) return;
+        if (disk?.includes("\0")) { this.error = "二进制文件:此处不可编辑"; return; }
+        let draft;
+        try { draft = await loadDraft(file); }
+        catch (e) { if (this.gen === gen) this.draftError = `Draft unavailable: ${String(e).slice(0, 120)}`; }
+        if (this.gen !== gen) return; // reopened meanwhile (another file, or Reload): that open owns the editor
+        this.draft = draft;
+        const saved = draft?.saved;
+        if (disk === null && !saved) { this.error = "文件不存在"; return; }
+        this.recovery = Boolean(saved && saved.text !== disk);
+        const text = this.recovery ? saved.text : disk;
+        this.base = this.recovery ? saved.base : disk;
+        this.crlf = onlyCRLF(this.base);
+        this.conflict = this.base !== disk;
+        this.dirty = this.recovery;
+        this.lang = language(file, text);
+        this.setText(text);
+        this.applyPalette(directorTheme(cx));
+        this.follow(file, cx);
+      } catch (e) {
+        if (this.gen === gen) this.error = /valid UTF-8/.test(String(e)) ? "非 UTF-8 文本:此处不可编辑" : `Could not read the file: ${String(e).slice(0, 160)}`;
+      }
+      finally { cx.notify(); }
+    });
+  }
+
+  // GPUI takes syntax colors only at construction. Preserve the live buffer and selection,
+  // including unsaved edits, and leave the disk watcher and draft checkpoint untouched.
+  applyPalette(t) {
+    const prior = this.code, text = prior ? prior.value() : this.text;
+    const selection = prior?.selected_range(), s = settings();
+    const code = EditorState.new({ language: this.lang, value: text, tab_size: TAB4.has(this.lang) ? 4 : 2, hard_tabs: hardTabs(this.lang, text),
+      font_family: t.type.data, font_size: s.font_size, soft_wrap: shared(WRAP) === true,
+      syntax: { keyword: t.review, string: t.working, "string.escape": t.doing, comment: t.muted, function: t.doing, type: t.attention,
+        number: t.danger, constant: t.doing, boolean: t.doing, heading: t.doing, link: t.doing, code: t.working, quote: t.muted } });
+    code.on("change", (_e, cx) => {
+      if (this.code !== code) return;
+      this.setText(this.code.value());
+      this.revealing = (this.revealing ?? 0) + 1; // typing cancels a scroll in progress (reveal)
+      if (this.findOpen) this.search(false);
+      const d = this.content() !== this.base;
+      if (d !== this.dirty) { this.dirty = d; this.backup(cx); }
+      cx.notify();
+    });
+    code.on("focus", () => { if (this.code === code) this.codeFocused = true; });
+    code.on("blur", () => { if (this.code === code) this.codeFocused = false; });
+    this.code = code;
+    this.appearance = t.appearance;
+    if (prior) {
+      code.set_selected_range(selection);
+      prior.release();
+      if (this.codeFocused) code.focus();
+    }
+  }
+
+  // Size on disk in bytes, "folder", or null when the file is missing. Also notes its real path and what Save would change.
+  async size(file) {
+    const out = (await python(`import os, stat, sys
+try:
+    info = os.stat(sys.argv[1])
+    if stat.S_ISDIR(info.st_mode):
+        sys.exit(print("folder"))
+    print(info.st_size, info.st_nlink, int(os.access(sys.argv[1], os.W_OK)), flush=True)
+    sys.stdout.buffer.write(os.fsencode(os.path.realpath(sys.argv[1])))
+except FileNotFoundError:
+    print("missing")`, file)).trim();
+    if (out === "missing") return null;
+    if (out === "folder") return out;
+    const [, size, links, writable, real] = /^(\d+) (\d+) ([01])\n(.+)$/s.exec(out) ?? [];
+    if (!size) throw new Error("python3 返回的文件大小无效");
+    if (file === this.file) Object.assign(this, { real, linked: Number(links) > 1, readonly: writable === "0" });
+    return Number(size);
+  }
+
+  // Whether a batch of folder events names the file or a folder above it. The watch covers the whole tree below the
+  // file's folder. Letter case, Unicode form and /private are ignored: an extra read is harmless, a missed one is not.
+  // An empty batch names nothing, so it counts too.
+  touches(paths, file) {
+    if (!paths.length) return true;
+    const plain = (p) => norm(p).normalize("NFC").toLowerCase().replace(/^\/private\//, "/");
+    const mine = [plain(file), plain(this.real || file)];
+    return paths.some((p) => { const at = plain(p); return mine.some((m) => m === at || m.startsWith(at + "/")); });
+  }
+
+  backup(cx) {
+    const draft = this.draft;
+    if (!draft || draft.writing || this.recovery || this.discarding || this.closed || this.saving) return;
+    if (this.dirty && draft.saved?.text === this.content() && draft.saved.base === this.base) return;
+    if (!this.dirty && !draft.saved) return;
+    cx.spawn(async (cx) => {
+      if (this.draft !== draft || draft.writing || this.saving || this.discarding || this.closed) return;
+      draft.writing = checkpoint(draft, this.base, this.content());
+      try {
+        await draft.writing;
+        if (this.draft === draft && this.draftError) { this.draftError = null; cx.notify(); }
+      } catch (e) {
+        if (this.draft === draft) { this.draftError = `Draft failed: ${String(e).slice(0, 120)}`; cx.notify(); }
+      } finally { draft.writing = null; }
+      // Undo may have returned to the disk version while the first write was in flight.
+      if (this.draft === draft && !this.dirty && draft.saved && !this.draftError) this.backup(cx);
+    });
+  }
+
+  discard(cx, next) {
+    if (this.saving || this.discarding) return;
+    this.discarding = true;
+    const draft = this.draft;
+    cx.spawn(async (cx) => {
+      try {
+        if (draft) {
+          await draft.writing?.catch(() => {});
+          await checkpoint(draft, this.base, this.base);
+        }
+        if (next) this.open(next.file, cx, next.root);
+        else if (this.overlay) closeOverlay(this.overlay);
+      } catch (e) {
+        this.discarding = false;
+        this.draftError = `Cannot discard draft: ${String(e).slice(0, 120)}`;
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  setText(text) { this.text = text; this.starts = lineStarts(text); }
+  // The text as it goes to disk and into drafts. Enter inserts a bare line feed, even in a CRLF file.
+  content(text = this.text) { return this.crlf ? text.replace(/\r?\n/g, "\r\n") : text; }
+
+  // Where the file lives: the main checkout or a dev's worktree (git worktree list from the root, read-only).
+  where(cx) {
+    const root = this.root;
+    if (!root || this.whereFor === root) return;
+    this.whereFor = root;
+    cx.spawn(async (cx) => {
+      const r = await exec("git", [...READ, "worktree", "list", "--porcelain"], { cwd: root, timeout: 5000 }).catch(() => null);
+      if (this.whereFor !== root) return;
+      this.worktrees = r?.code === 0 ? parseWorktrees(r.stdout).filter((w) => !w.bare) : [];
+      cx.notify();
+    });
+  }
+
+  // gen guards both awaits: without it, a file switch during the disk read could load the OLD file's text into the
+  // new file's editor (a later Save would then write it there), and Reload left a second loop running.
+  follow(file, cx) {
+    const dir = file.slice(0, file.lastIndexOf("/")) || "/", gen = this.gen;
+    cx.spawn(async (cx) => {
+      for (let next = null; this.gen === gen;) {
+        let paths = null;
+        try {
+          this.watch = next ?? watchFolder(dir);
+          next = null;
+          paths = await this.watch;
+          if (this.gen !== gen || !this.code) return;
+          // Watch again before reading, so a change during the read is not lost.
+          next = this.watch = watchFolder(dir);
+          next.catch(() => {}); // awaited above, on the next turn
+        } catch { paths = null; await cx.sleep(5000); }
+        if (this.gen !== gen || !this.code) return;
+        if (paths && !this.touches(paths, file)) continue;
+        const { linked, readonly } = this;
+        let size, disk, base, attributes;
+        try {
+          // A read that overlaps Save can return the text from before it: read again after the save.
+          do {
+            while (this.saving && this.gen === gen) await cx.sleep(50);
+            base = this.base;
+            [size, attributes] = await Promise.all([this.size(file), readAttributes(file)]);
+            if (this.gen !== gen || !this.code) return;
+            disk = size !== null && size <= MAX_BYTES ? await readTextFile(file) : null;
+          } while (this.gen === gen && (this.saving || this.base !== base));
+        } catch (e) {
+          if (this.gen === gen) { this.msg = `Could not read: ${String(e).slice(0, 120)}`; cx.notify(); }
+          continue;
+        }
+        if (this.gen !== gen || !this.code) return;
+        this.attributes = attributes;
+        if (size === null) {
+          if (!this.missing && !this.recovery) { this.missing = true; this.conflict = false; cx.notify(); }
+          continue;
+        }
+        if (this.missing || this.linked !== linked || this.readonly !== readonly) { this.missing = false; cx.notify(); }
+        if (size > MAX_BYTES) { this.msg = "磁盘文件已超 1 MB:未重载"; cx.notify(); continue; }
+        if (disk == null || disk.includes("\0") || disk === this.base) continue;
+        if (!this.dirty) {
+          const r = this.code.selected_range();
+          this.base = disk; this.crlf = onlyCRLF(disk); this.code.set_value(disk); this.setText(disk);
+          try { this.code.set_selected_range(r); } catch {}
+          if (this.findOpen) this.search(false);
+          this.msg = "已重载:磁盘已变化";
+        } else this.conflict = true;
+        cx.notify();
+      }
+    });
+  }
+
+  // Runs in its own task: a click's cx goes stale at the first await, so the buttons would never redraw.
+  // then = { file, root } to open once the save succeeded (pending banner).
+  save(cx, force, then) {
+    if (!this.code || this.saving || this.recovery || this.discarding) return;
+    if (this.conflict && !force) { cx.notify(); return; }
+    const text = this.content(this.code.value()), file = this.file, gen = this.gen, draft = this.draft;
+    if (!force && !this.missing && text === this.base) { // nothing to write
+      this.saveError = null;
+      if (then) this.discard(cx, then); else cx.notify();
+      return;
+    }
+    let expected = this.missing ? null : this.base; // null creates the file, and never replaces one that came back
+    this.saving = true; cx.notify();
+    const attributes = expected === null ? "" : this.attributes;
+    const save = this.unfinished = { file, text, attributes, ...(force ? {} : { expected }) };
+    cx.spawn(async (cx) => {
+      try {
+        if (force) save.expected = expected = await readTextFile(file);
+        // Nothing may come before the write: the window can close right after Save, and Herdr then answers no more.
+        await writeTextFile(file, text, expected); // keeps the file's mode, and writes through a symlink
+        const lost = attributes === null
+          || (attributes !== "" && await python(ATTRIBUTES, file, attributes).then(() => false, () => true));
+        if (this.gen !== gen) return;
+        this.base = text; this.dirty = this.content(this.code.value()) !== text; this.conflict = this.missing = this.linked = false;
+        this.saveError = null;
+        this.msg = `Saved at ${new Date().toTimeString().slice(0, 5)}${lost ? ", without its extended attributes" : ""}`;
+        if (draft) {
+          await draft.writing?.catch(() => {});
+          if (this.gen !== gen) return;
+          try {
+            await checkpoint(draft, text, this.content(this.code.value()));
+            this.draftError = null;
+          } catch (e) { this.draftError = `Draft failed: ${String(e).slice(0, 120)}`; }
+        }
+        if (then && this.gen === gen && !this.dirty && !this.conflict && !(draft && this.draftError)) this.open(then.file, cx, then.root);
+      } catch (e) {
+        const disk = await readTextFile(file).catch(() => undefined);
+        if (this.gen !== gen) return;
+        if (disk !== undefined && disk !== expected) { this.missing = disk === null; this.conflict = !this.missing; }
+        this.saveError = `Failed: ${String(e).slice(0, 160)}`;
+      } finally {
+        if (this.gen === gen) { this.saving = false; this.unfinished = null; }
+        cx.notify();
+      }
+    });
+  }
+
+  closeEditor(cx) {
+    if (this.discarding) return;
+    if (this.dirty && !this.recovery) {
+      if (Date.now() - this.armed > 3000) { this.armed = Date.now(); cx.notify(); return; }
+      this.discard(cx);
+    } else if (this.overlay) closeOverlay(this.overlay);
+  }
+
+  // ── Find / go to line ──
+  // The field is only drawn at the next render: focus now, then once more after that render.
+  focusLater(cx, input) { input.focus(); cx.timer.after(60, () => input?.focus()); }
+
+  openFind(cx, query) {
+    if (!this.code || !this.findInput) return;
+    const r = this.code.selected_range(), picked = this.text.slice(r.start, r.end);
+    this.findOpen = true; this.gotoOpen = false; this.anchor = r.start;
+    const q = typeof query === "string" ? query : picked && !picked.includes("\n") && picked.length <= 200 ? picked : null;
+    if (q !== null) this.findInput.set_value(q);
+    const v = this.findInput.value();
+    this.findInput.set_selected_range({ start: 0, end: v.length }); // typing replaces the query
+    this.search(true, cx);
+    this.focusLater(cx, this.findInput);
+  }
+
+  openGoto(cx, line) {
+    if (!this.code || !this.gotoInput) return;
+    this.gotoOpen = true; this.findOpen = false;
+    if (line !== undefined && line !== null) { this.gotoLine(String(line), cx); return; }
+    this.gotoInput.set_value("");
+    this.focusLater(cx, this.gotoInput);
+  }
+
+  closeBars() {
+    if (!this.findOpen && !this.gotoOpen) return;
+    this.findOpen = false; this.gotoOpen = false;
+    this.code?.focus();
+  }
+
+  // Every match (escaped regex; `i` without case gives exact offsets, unlike toLowerCase()).
+  // select: select the first match from the anchor (typing in the field); else keep the current one.
+  search(select, cx) {
+    const q = this.findInput?.value() ?? "";
+    this.matches = [];
+    if (q && this.code) {
+      const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), this.caseSensitive ? "g" : "gi");
+      for (let m; (m = re.exec(this.text)) && this.matches.length < MAX_MATCHES;) this.matches.push({ start: m.index, end: m.index + m[0].length });
+    }
+    if (!this.matches.length) { this.idx = -1; return; }
+    if (select) {
+      const i = this.matches.findIndex((m) => m.start >= this.anchor);
+      this.pick(i === -1 ? 0 : i, cx);
+    } else {
+      const r = this.code.selected_range();
+      this.idx = this.matches.findIndex((m) => m.start === r.start && m.end === r.end);
+    }
+  }
+
+  // Next = the first match starting after the selection; previous = the last one before it. Wraps at both ends.
+  step(dir, cx) {
+    if (!this.code) return;
+    if (!this.matches.length) { this.search(false); if (!this.matches.length) return; }
+    const r = this.code.selected_range(), n = this.matches.length;
+    let i;
+    if (dir > 0) { i = this.matches.findIndex((m) => m.start >= r.end && !(m.start === r.start && m.end === r.end)); if (i === -1) i = 0; }
+    else { i = -1; for (let k = n - 1; k >= 0; k--) if (this.matches[k].start < r.start) { i = k; break; } if (i === -1) i = n - 1; }
+    this.pick(i, cx);
+  }
+
+  pick(i, cx) {
+    const m = this.matches[i];
+    this.idx = i; this.anchor = m.start;
+    this.reveal({ start: m.start, end: m.end }, cx);
+  }
+
+  // set_selected_range scrolls the Editor as little as it can, from the LAST selection set before the render: the
+  // target lands on the first or last visible line. The lines REVEAL below and above are selected one frame (~30 ms)
+  // apart first, to keep context around the target; the final selection is set at once.
+  reveal(r, cx) {
+    this.code.set_selected_range(r); this.sel = r;
+    if (!cx) return;
+    const L = lineOf(this.starts, r.start), last = this.starts.length - 1, token = this.revealing = (this.revealing ?? 0) + 1;
+    const steps = [Math.min(L + REVEAL, last), Math.max(L - REVEAL, 0)].map((l) => ({ start: this.starts[l], end: this.starts[l] }));
+    cx.spawn(async (cx) => {
+      for (const at of [...steps, r]) {
+        await cx.sleep(30);
+        if (token !== this.revealing || !this.code) return;
+        this.code.set_selected_range(at);
+      }
+    });
+  }
+
+  gotoLine(raw, cx) {
+    const [l, c] = String(raw).trim().split(/[:,\s]+/).map((x) => parseInt(x, 10));
+    if (!this.code || !Number.isFinite(l)) return;
+    const line = Math.min(Math.max(l, 1), this.starts.length) - 1;
+    const start = this.starts[line], end = line + 1 < this.starts.length ? this.starts[line + 1] - 1 : this.text.length;
+    const off = Math.min(start + (Number.isFinite(c) ? Math.max(c, 1) - 1 : 0), end);
+    this.reveal({ start: off, end: off }, cx);
+    this.gotoOpen = false;
+    this.code.focus();
+  }
+
+  toggleWrap() {
+    const wrap = shared(WRAP) !== true;
+    setShared(WRAP, wrap);
+    this.code?.set_soft_wrap(wrap);
+  }
+
+  // ── Drawing ──
+  btn(t, id, text, action, primary, danger) {
+    const variant = primary ? (danger ? "danger" : "primary") : "secondary";
+    return button(t, this, id, text, (_e, cx) => { cx.stop_propagation(); action(cx); }, variant)
+      .on_mouse_down("left", stop);
+  }
+
+  chip(t, id, text, action, on, tip) {
+    return smallButton(t, this, id, text, (_e, cx) => { cx.stop_propagation(); action(cx); cx.notify(); }, "ghost")
+      .text_color(on ? t.action : t.secondary)
+      .when(Boolean(on), el => el.bg(t.tile).border_color(t.action))
+      .when(Boolean(tip), el => el.tooltip(tip)).on_mouse_down("left", stop);
+  }
+
+  field(t, id, state, w) {
+    return div().id(id).w(w).h(32).px(8).min_w(80).flex().items_center().rounded(radius.action).border_1().border_color(t.action).bg(t.backdrop)
+      .cursor_text().on_mouse_down("left", stop).child(Input.new(state).h_full().w_full().font_family(t.type.data).text_size(t.type.code).text_color(t.text));
+  }
+
+  findBar(t) {
+    const n = this.matches.length, q = this.findInput.value();
+    const at = this.idx >= 0 ? ` · line ${lineOf(this.starts, this.matches[this.idx].start) + 1}` : "";
+    const count = !q ? "" : !n ? "无结果" : `${this.idx >= 0 ? this.idx + 1 : "?"} / ${n >= MAX_MATCHES ? `${MAX_MATCHES}+` : n}${at}`;
+    return h_flex().id("director-editor-find").h(48).flex_none().px(16).gap(8).items_center().bg(t.panel).border_b_1().border_color(t.divider)
+      .on_key_down((e, cx) => { if (e.key === "escape") { this.closeBars(); cx.stop_propagation(); cx.notify(); } })
+      .child(this.field(t, "director-editor-find-field", this.findInput, 300))
+      .child(this.chip(t, "director-editor-case", "Aa", (cx) => { this.caseSensitive = !this.caseSensitive; this.search(true, cx); }, this.caseSensitive, "区分大小写"))
+      .child(div().min_w(150).text_size(11.5).text_color(q && !n ? t.danger : t.muted).child(count))
+      .child(this.chip(t, "director-editor-prev", "↑", (cx) => this.step(-1, cx), false, "上一个(Shift+Enter)"))
+      .child(this.chip(t, "director-editor-next", "↓", (cx) => this.step(1, cx), false, "下一个(Enter)"))
+      .child(div().flex_1())
+      .child(this.chip(t, "director-editor-find-close", "✕", () => this.closeBars(), false, "关闭(Esc)"));
+  }
+
+  gotoBar(t) {
+    return h_flex().id("director-editor-goto").h(48).flex_none().px(16).gap(8).items_center().bg(t.panel).border_b_1().border_color(t.divider)
+      .on_key_down((e, cx) => { if (e.key === "escape") { this.closeBars(); cx.stop_propagation(); cx.notify(); } })
+      .child(div().text_size(12).text_color(t.muted).child("跳转行"))
+      .child(this.field(t, "director-editor-goto-field", this.gotoInput, 160))
+      .child(div().text_size(11.5).text_color(t.muted).child(`1 – ${this.starts.length}`))
+      .child(div().flex_1())
+      .child(this.chip(t, "director-editor-goto-close", "✕", () => this.closeBars(), false, "关闭(Esc)"));
+  }
+
+  statusBar(t) {
+    const r = this.sel ?? { start: 0, end: 0 }, line = lineOf(this.starts, r.start);
+    const sep = () => div().text_color(t.border).child("│");
+    const picked = r.end - r.start;
+    return h_flex().id("director-editor-status").flex_none().flex_wrap().px(16).py(4).gap(8).items_center()
+      .border_t_1().border_color(t.divider).bg(t.panel).text_size(12).text_color(t.secondary)
+      .child(data(t, `Ln ${line + 1}, Col ${r.start - this.starts[line] + 1}`, 12))
+      .when(picked > 0, el => el.child(data(t, `(${picked} selected)`, 12).text_color(t.muted)))
+      .child(sep()).child(div().child(label(this.file, this.lang)))
+      .child(sep()).child(data(t, `${this.starts.length} line${this.starts.length === 1 ? "" : "s"}`, 12))
+      .child(div().flex_1())
+      .child(this.chip(t, "director-editor-st-find", "查找  Ctrl+F", (cx) => this.openFind(cx), this.findOpen))
+      .child(this.chip(t, "director-editor-st-goto", "行  Ctrl+G", (cx) => this.openGoto(cx), this.gotoOpen))
+      .child(this.chip(t, "director-editor-st-wrap", "折行", () => this.toggleWrap(), shared(WRAP) === true, "按窗口宽度折行"));
+  }
+
+  // The file's folder: from the worktree root (prefixed with its name) when it is inside it, else from ~.
+  folderOf() {
+    const file = this.file || "", dir = file.slice(0, file.lastIndexOf("/") + 1), root = this.root ? `${this.root}/` : null;
+    if (root && dir.startsWith(root)) return `${this.root.split("/").pop()}/${dir.slice(root.length)}`;
+    return dir.startsWith(`${home()}/`) ? `~/${dir.slice(home().length + 1)}` : dir;
+  }
+
+  // Where the file lives: "主检出", or the task of each dev working in that worktree.
+  whereTags(t) {
+    const list = this.worktrees || [];
+    if (!this.root || !list.length) return { tags: [], working: false };
+    const paths = list.map((w) => w.path);
+    const root = devWorktree(this.root, paths) || this.root;
+    const isMain = root === list[0].path;
+    const devs = terminals().filter((x) => x.labels?.["director.role"] === "dev" && x.state === "live"
+      && devWorktree(x.cwd || x.foreground?.cwd, paths) === root);
+    const tags = [];
+    if (isMain) tags.push(this.tag(t, "director-editor-tag-main", "主检出", null, "仓库的主检出"));
+    for (const d of devs) {
+      const st = stateOf(d);
+      tags.push(this.tag(t, `director-editor-tag-${d.address}`, cut(d.labels?.["director.task"] || d.name || d.address, 32), st === "working" ? t.working : st === "blocked" ? t.attention : t.muted,
+        `${d.name || d.address} · ${d.labels?.["director.engine"] || "dev"} · ${st || "no status"}`));
+    }
+    if (!isMain && !devs.length) {
+      const w = list.find((x) => x.path === root);
+      tags.push(this.tag(t, "director-editor-tag-wt", w?.branch ? w.branch.replace(/^director\//, "") : root.split("/").pop(), null, root));
+    }
+    return { tags, working: devs.some((d) => stateOf(d) === "working") };
+  }
+
+  tag(t, id, text, dot, tip) {
+    return h_flex().id(id).gap(4).px(8).h(24).items_center().rounded(radius.action).bg(t.tile).text_size(12).text_color(t.secondary)
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .when(Boolean(dot), (el) => el.child(div().size(6).flex_none().rounded_full().bg(dot)))
+      .child(div().min_w(0).truncate().child(text));
+  }
+
+  saveState(t) {
+    if (this.saving) return badge(t, "Saving…");
+    if (this.saveError) return badge(t, " 保存失败", t.danger);
+    if (this.recovery) return badge(t, "草稿", t.attention);
+    if (this.conflict) return badge(t, "磁盘已变化", t.attention);
+    if (this.missing) return badge(t, "磁盘上已删除", t.attention);
+    if (this.dirty) return badge(t, "● 已修改", t.attention);
+    if (this.msg) return badge(t, this.msg);
+    return badge(t, "✓ 已保存", t.working);
+  }
+
+  render(t) {
+    t = t || directorTheme();
+    this.nextPalette = t;
+    const s = settings();
+    const root = v_flex().id("director-editor").size_full().min_h(0).overflow_hidden().bg(t.backdrop).text_color(t.text)
+      .font_family(t.type.ui).border_1().border_color(t.stroke);
+    if (!this.findInput) return root.child(div().p(12).text_size(12.5).text_color(t.muted).child("加载中…")); // not initialised
+    const path = this.file ? this.folderOf() + this.file.split("/").pop() : "";
+    const armed = Date.now() - this.armed < 3000;
+    const { tags, working } = this.whereTags(t);
+    const banner = (text, ...btns) => h_flex().flex_none().px(16).py(12).gap(8).items_center().flex_wrap().bg(t.tile)
+      .child(div().flex_1().min_w(200).text_size(12).child(text)).children(btns);
+    return root
+      .on_key_down((e, cx) => { const c = KEYS[e.keystroke]; if (c) { cx.stop_propagation(); this.key(c, cx, "window"); cx.notify(); } })
+      .child(h_flex().flex_none().px(16).py(12).gap(12).items_center().flex_wrap().border_b_1().border_color(t.divider).bg(t.panel)
+        .child(h_flex().flex_1().min_w(160).gap(8).items_center().overflow_hidden()
+          .child(directorMark(t, { size: 20 }))
+          .child(svg("mods/director/brand/file.svg").size(20).flex_none().text_color(t.secondary))
+          .child(data(t, path, t.type.control).min_w(80).truncate().text_ellipsis_middle().tooltip(this.file || ""))
+          .children(tags))
+        .when(Boolean(this.code), el => el.child(this.saveState(t)))
+        .when((this.dirty || this.missing) && !this.recovery, el => el.child(this.btn(t, "director-editor-save", this.saving ? "Saving…" : "保存  Ctrl+S", cx => this.save(cx), true)))
+        .child(this.btn(t, "director-editor-close", armed ? "不保存关闭?" : "关闭", cx => this.closeEditor(cx), armed, true)))
+      .when(working, el => el.child(div().flex_none().px(16).py(8).text_size(13).text_color(t.attention)
+        .border_b_1().border_color(t.divider).child("有开发正在此 worktree 工作,编辑期间可能改动此文件。")))
+      .children([this.missing && "此文件已在磁盘删除。保存会重建。",
+        this.readonly && !this.missing && "此文件只读。保存仍会替换。",
+        this.linked && !this.missing && "此文件另有硬链接。保存会将其分离。"].filter(Boolean)
+        .map(text => div().flex_none().px(16).py(8).text_size(13).text_color(t.attention).border_b_1().border_color(t.divider).child(text)))
+      .when(Boolean(this.saveError), el => el.child(div().flex_none().px(16).py(8).text_size(13).text_color(t.danger).child(this.saveError)))
+      .when(Boolean(this.draftError), (el) => el.child(div().flex_none().p(8).text_size(12).text_color(t.danger).child(this.draftError)))
+      .when(this.recovery, (el) => el.child(banner(this.conflict ? "未保存草稿。文件已在磁盘变化。" : "此文件有未保存草稿。",
+        this.btn(t, "director-editor-recover", "恢复草稿", (cx) => { this.recovery = false; cx.notify(); }, true),
+        this.btn(t, "director-editor-discard", "放弃草稿", (cx) => this.discard(cx, { file: this.file })))))
+      .when(this.conflict && !this.recovery, (el) => el.child(banner("编辑期间文件在磁盘上变化(开发或负责人?)。",
+        this.btn(t, "director-editor-reload", "重载(放弃我的改动)", (cx) => this.discard(cx, { file: this.file })),
+        this.btn(t, "director-editor-force", "用我的版本覆盖", (cx) => this.save(cx, true), true, true))))
+      .when(Boolean(this.pending), (el) => el.child(banner(`Unsaved changes: ${this.pending?.file?.split("/").pop()} is waiting.`,
+        this.btn(t, "director-editor-pend-save", "保存后打开", (cx) => this.save(cx, false, this.pending), true),
+        this.btn(t, "director-editor-pend-drop", "放弃我的改动", (cx) => this.discard(cx, this.pending)),
+        this.btn(t, "director-editor-pend-keep", "留在此处", (cx) => { this.pending = null; cx.notify(); }))))
+      .when(Boolean(this.code && this.findOpen && this.findInput), (el) => el.child(this.findBar(t)))
+      .when(Boolean(this.code && this.gotoOpen && this.gotoInput), (el) => el.child(this.gotoBar(t)))
+      .child(this.recovery || this.discarding ? div().flex_1() : this.code
+        ? div().flex_1().min_h(0).on_mouse_down("left", stop)
+            .child(Editor.new(this.code).font_family(t.type.data).text_size(s.font_size).text_color(t.text).size_full())
+        : div().flex_1().p(12).text_size(12.5).text_color(this.error ? t.danger : t.muted).child(this.error || "加载中…"))
+      .when(Boolean(this.code && !this.recovery), (el) => el.child(this.statusBar(t)));
+  }
+}

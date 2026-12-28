@@ -1,0 +1,18 @@
+{
+  "place": "none",
+  "focusable": false,
+  "overlay": {
+    "width": 780,
+    "height": 640
+  },
+  "palette": [
+    {
+      "title": "Herdr Line: Configure Status Bar",
+      "command": "mod.open",
+      "args": {
+        "name": "ccline"
+      },
+      "words": "herdr-line line statusline context quota theme preset skin"
+    }
+  ]
+}

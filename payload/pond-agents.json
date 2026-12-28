@@ -1,0 +1,570 @@
+{
+  "default": "classic",
+  "spaces": {},
+  "agents": {
+    "t9m": "ai-qwen"
+  },
+  "sets": {
+    "ai-chatgpt": {
+      "name": "AI娘·ChatGPT",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/ChatGPT.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-claude": {
+      "name": "AI娘·Claude",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Claude.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-gemini": {
+      "name": "AI娘·Gemini",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Gemini.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-gemini-wink": {
+      "name": "AI娘·Gemini（眨眼）",
+      "slots": {
+        "working": {
+          "image": "pond-figures/musume/claude-critical.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Gemini-wink.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-deepseek": {
+      "name": "AI娘·DeepSeek",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/DeepSeek.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-grok": {
+      "name": "AI娘·Grok",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Grok.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-kimi": {
+      "name": "AI娘·Kimi",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Kimi.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-glm": {
+      "name": "AI娘·GLM",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/GLM.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-qwen": {
+      "name": "AI娘·Qwen",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "none"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "none"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Qwen.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-seedance": {
+      "name": "AI娘·Seedance",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Seedance.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-mistral": {
+      "name": "AI娘·Mistral",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Mistral.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-llama": {
+      "name": "AI娘·Llama",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Llama.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-minimax": {
+      "name": "AI娘·MiniMax",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/MiniMax.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "ai-hunyuan": {
+      "name": "AI娘·Hunyuan",
+      "slots": {
+        "working": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/xiaodot/Hunyuan.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "pet-claude": {
+      "name": "桌宠·Claude娘",
+      "slots": {
+        "working": {
+          "image": "pond-figures/musume/claude-working.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/musume/claude-critical.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/musume/claude-critical.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/musume/claude-done.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/musume/claude-idle.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/musume/claude-depleted.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/musume/claude-low.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "pet-gpt": {
+      "name": "桌宠·GPT娘",
+      "slots": {
+        "working": {
+          "image": "pond-figures/musume/gpt-working.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/musume/gpt-critical.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/musume/gpt-critical.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/musume/gpt-done.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/musume/gpt-idle.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/musume/gpt-depleted.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/musume/gpt-low.png",
+          "motion": "shake"
+        }
+      }
+    },
+    "pet-gemini": {
+      "name": "桌宠·Gemini娘",
+      "slots": {
+        "working": {
+          "image": "pond-figures/musume/gemini-working.png",
+          "motion": "bob"
+        },
+        "blocked": {
+          "image": "pond-figures/musume/gemini-critical.png",
+          "motion": "hop"
+        },
+        "waiting": {
+          "image": "pond-figures/musume/gemini-critical.png",
+          "motion": "shake"
+        },
+        "done": {
+          "image": "pond-figures/musume/gemini-done.png",
+          "motion": "hop"
+        },
+        "idle": {
+          "image": "pond-figures/musume/gemini-idle.png",
+          "motion": "pulse"
+        },
+        "snooze": {
+          "image": "pond-figures/musume/gemini-depleted.png",
+          "motion": "pulse"
+        },
+        "urge": {
+          "image": "pond-figures/musume/gemini-low.png",
+          "motion": "shake"
+        }
+      }
+    }
+  }
+}

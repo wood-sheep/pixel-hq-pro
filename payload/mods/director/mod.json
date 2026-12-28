@@ -1,0 +1,14 @@
+{
+  "id": "director",
+  "title": "Director",
+  "description": "一个 Herdr mod:你指挥,你的 AI 团队交付。给负责人一个目标,并行跑开发 agent,并选择哪些产品决策与合并需要你的批准。",
+  "place": "none",
+  "palette": [
+    {
+      "title": "Director",
+      "command": "tab.new",
+      "args": { "mod": "director", "name": "Director" },
+      "words": "director claude codex lead dev agents feed live pair"
+    }
+  ]
+}

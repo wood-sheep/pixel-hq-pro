@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""director-statusline: Claude Code `statusLine` command for the sessions Director starts.
+
+Director passes it with `claude --settings '{"statusLine":{"type":"command","command":"director-statusline","padding":0}}'`.
+On each refresh Claude Code pipes its statusline JSON on stdin; this command
+
+1. saves it, plus `"saved_at"` (epoch seconds), atomically as `$XDG_CACHE_HOME/director/claude/$HC_TERMINAL_ID.json`
+   (the snapshot `director-status` reads; nothing is saved when HC_TERMINAL_ID is unset or stdin is not a JSON object);
+2. runs the user's OWN statusline command with the same stdin and prints its output, so their statusline is unchanged.
+   The user's command is `statusLine.command` from `$CLAUDE_CONFIG_DIR/settings.json` (default
+   `~/.claude/settings.json`). A command that is director-statusline itself is ignored. `DIRECTOR_USER_STATUSLINE`
+   in the environment overrides it (empty = none);
+3. without a user command (or when it prints nothing), prints a compact line: `Opus 5.5 · ctx 9% · $1.60`.
+
+For a basic engine's explicit Director status object, print just its name and state. Skip Claude's snapshot and hook.
+Never fails: any error still prints a line and exits 0.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+USER_TIMEOUT_S = 10
+SELF = "director-statusline"
+
+
+def cache_root() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "director"
+
+
+def save_snapshot(data: dict) -> None:
+    """Atomic write of the snapshot of this terminal (skipped without HC_TERMINAL_ID)."""
+    term = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not term or not re.fullmatch(r"[A-Za-z0-9_.-]+", term):
+        return
+    folder = cache_root() / "claude"
+    folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    snap = dict(data)
+    snap["saved_at"] = round(time.time(), 3)
+    target = folder / f"{term}.json"
+    new = not target.exists()
+    # Not tempfile: loading it takes a third of the time of this command.
+    tmp = folder / f"tmp{os.getpid()}-{time.time_ns()}"
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with open(fd, "w") as fh:
+            json.dump(snap, fh)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if new:  # once per terminal is often enough
+        clear_old(folder)
+
+
+def clear_old(folder: Path) -> None:
+    """Delete the snapshots nothing has written for 30 days, and what a killed write left behind."""
+    now = time.time()
+    for path in folder.iterdir():
+        days = 30 if path.suffix == ".json" else 1 if path.name.startswith("tmp") else None
+        try:
+            if days and now - path.stat().st_mtime > days * 86400:
+                path.unlink()
+        except OSError:
+            pass  # a folder, or another session deleted it first
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def user_command(data: dict) -> str | None:
+    """The user's own statusline command (see the module docstring), or None."""
+    cmd = os.environ.get("DIRECTOR_USER_STATUSLINE")
+    if cmd is not None:
+        return cmd.strip() if cmd.strip() and SELF not in cmd else None
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    folder = Path(os.path.expanduser(config)) if config else Path.home() / ".claude"
+    if not folder.is_absolute():
+        return None
+    line = _read_json(folder / "settings.json").get("statusLine")
+    cmd = line.get("command") if isinstance(line, dict) else None
+    return cmd if isinstance(cmd, str) and cmd.strip() and SELF not in cmd else None
+
+
+def run_user(cmd: str, raw: bytes) -> str:
+    """The user's command's stdout ('' on failure or timeout)."""
+    import subprocess  # slow to load, and most users have no command
+    try:
+        res = subprocess.run(cmd, shell=True, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=USER_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout.decode("utf-8", "replace")
+
+
+def _num(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def basic_engine(data: dict) -> str:
+    engine = data.get("engine")
+    return engine if isinstance(engine, str) and engine not in ("claude", "codex") else ""
+
+
+def compact_line(data: dict) -> str:
+    """'Opus 5.5 · ctx 9% · $1.60' from the statusline JSON (parts that are missing are left out)."""
+    if engine := basic_engine(data):
+        name = data.get("engine_name")
+        state = data.get("state")
+        return (name if isinstance(name, str) and name else engine) + (
+            f" · {state}" if isinstance(state, str) and state else "")
+    parts = []
+    model = data.get("model")
+    if isinstance(model, dict):
+        name = model.get("display_name") or model.get("id")
+    else:
+        name = model if isinstance(model, str) else None
+    parts.append(str(name) if name else "Claude")
+    cw = data.get("context_window") if isinstance(data.get("context_window"), dict) else {}
+    pct = _num(cw.get("used_percentage"))
+    if pct is None:
+        cur, size = cw.get("current_usage"), _num(cw.get("context_window_size"))
+        if isinstance(cur, dict) and size:
+            used = sum(_num(cur.get(k)) or 0 for k in
+                       ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            pct = used / size * 100
+    if pct is not None:
+        parts.append(f"ctx {pct:.0f}%")
+    cost = _num((data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict) else None)
+    if cost is not None:
+        parts.append(f"${cost:,.2f}")
+    return " · ".join(parts)
+
+
+def main() -> int:
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: director-statusline\n" + __doc__)
+        return 0
+    if sys.argv[1:]:
+        print("usage: director-statusline", file=sys.stderr)
+        return 2
+    raw = b""
+    data: dict = {}
+    try:
+        raw = sys.stdin.buffer.read()
+        parsed = json.loads(raw) if raw.strip() else {}
+        data = parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = {}
+    if basic_engine(data):
+        print(compact_line(data))
+        return 0
+    try:
+        if data:
+            save_snapshot(data)
+    except Exception as exc:  # noqa: BLE001 - the statusline must still print
+        report_crash(exc)
+    out = ""
+    try:
+        cmd = user_command(data)
+        if cmd:
+            out = run_user(cmd, raw)
+    except Exception as exc:  # noqa: BLE001
+        report_crash(exc)
+        out = ""
+    if not out.strip():
+        try:
+            out = compact_line(data)
+        except Exception as exc:  # noqa: BLE001
+            report_crash(exc)
+            out = "Claude"
+    sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def report_crash(error):
+    try:
+        import runpy
+        runpy.run_path(str(Path(__file__).resolve().with_name("director-issue")))["crash"](__file__, error)
+    except BaseException:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001
+        report_crash(exc)
+        print("Claude")
+        sys.exit(0)

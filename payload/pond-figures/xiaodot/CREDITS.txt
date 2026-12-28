@@ -1,0 +1,5 @@
+小dot · 像素 AI 娘（xiaodot-ai-girls-pixel-art）
+形象原设：ZipZipPipe（https://www.pixiv.net/users/18604994，非商业二创，使用时署名）
+像素重绘与多尺寸导出：小dot / 292991029（https://github.com/292991029/xiaodot-ai-girls-pixel-art）
+DeepSeek 鲸鱼娘原设：上善无形；DeepSeek 各图按 CC BY-NC-SA 4.0 分享。
+来源文件：art/96/*.png（96×96 透明 PNG）。仅限非商业用途。

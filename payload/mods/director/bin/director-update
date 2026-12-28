@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Check for Director releases, show release notes or update the installed clone. Output is JSON."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+TAG = re.compile(rf"refs/tags/v({VERSION})")
+HEADING = re.compile(rf"## \[({VERSION})\] - (\d{{4}}-\d{{2}}-\d{{2}})")
+COMMIT_PREFIX = re.compile(r"(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(?:\([^)]+\))?!?:\s+", re.I)
+COMMIT_SUFFIX = re.compile(r"(?:^|\s+)\([0-9a-f]{7,64}\)$", re.I)
+ERROR_MAX_AGE = 600  # a failed check (offline, asleep) must not hide a release for a day
+ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+
+
+def version_key(version: str) -> tuple:
+    return tuple(map(int, version.split(".")))
+
+
+def installed_version(data: Path, manifest: dict) -> str | None:
+    if manifest.get("mode") == "link":
+        source = manifest.get("source")
+        try:
+            if isinstance(source, str) and os.path.isabs(source):
+                path = Path(source) / "VERSION"
+            else:  # Older manifests lack source. Follow the installed mod link.
+                mod = data.parents[1] / "mods/director"
+                path = mod / "../../VERSION" if mod.is_symlink() else None
+            if path:
+                version = path.read_text(encoding="utf-8").strip()
+                if re.fullmatch(VERSION, version):
+                    return version
+        except (OSError, ValueError):
+            pass
+    version = manifest.get("version")
+    return version if isinstance(version, str) else None
+
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def write_cache(path: Path, result: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
+    try:
+        with tmp:
+            json.dump(result, tmp)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def ssh_command(source: str) -> str:
+    """The SSH command git itself would run here, made non-interactive when it takes OpenSSH options."""
+    command = os.environ.get("GIT_SSH_COMMAND")
+    if not command:
+        try:
+            command = git(source, "config", "--get", "core.sshCommand")
+        except ERRORS:
+            command = ""
+    command = command or shlex.quote(os.environ.get("GIT_SSH") or "ssh")
+    variant = os.environ.get("GIT_SSH_VARIANT")
+    if not variant:
+        try:
+            variant = git(source, "config", "--get", "ssh.variant")
+        except ERRORS:
+            variant = "auto"
+    if variant.lower() == "auto":
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            words = []
+        program = next((w for w in words if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", w)), "")
+        variant = "ssh" if os.path.basename(program) == "ssh" else ""
+    return command + " -o BatchMode=yes" if variant.lower() == "ssh" else command
+
+
+class TimedOut(ValueError):
+    """Git was stopped at its time limit: it refused nothing, and may have done part of the work."""
+
+
+def git(source: str, *args: str) -> str:
+    # No credential dialogs in Settings, and no second install via post-merge.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="false", GCM_INTERACTIVE="never", GIT_OPTIONAL_LOCKS="0",
+               DIRECTOR_NO_AUTO_UPDATE="1", SSH_ASKPASS="false", SSH_ASKPASS_REQUIRE="force")
+    if args[0] in ("ls-remote", "fetch"):
+        env["GIT_SSH_COMMAND"] = ssh_command(source)
+    try:
+        result = subprocess.run(["git", "-C", source, *args], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+    except subprocess.TimeoutExpired:
+        raise TimedOut(f"git {args[0]} timed out") from None  # its own message holds the clone's path
+    if result.returncode:
+        # Remote diagnostics can include credentials from the configured URL.
+        raise ValueError(f"git {args[0]} failed")
+    return result.stdout.strip()
+
+
+def require_clone(source: str) -> None:
+    if not source or not os.path.isabs(source):
+        raise ValueError("Missing source in install.json. Run ./install.sh again from the Director clone.")
+    # Git would otherwise walk up to an enclosing checkout.
+    if not (Path(source) / ".git").exists() or git(source, "rev-parse", "--is-inside-work-tree") != "true":
+        raise ValueError(f"Not a Git clone: {source}")
+
+
+def install_base(manifest: dict) -> list | None:
+    """The install a linked checkout runs on. A linked clone shows its new VERSION even when install.sh then failed."""
+    return [manifest.get("commit"), manifest.get("installed_at")] if manifest.get("mode") == "link" else None
+
+
+def unfinished(result: dict, source: str, current: str, base: list | None) -> bool:
+    """The last install of this version failed, and no install has completed since."""
+    return (base is not None and result.get("install_pending") is True and result.get("install_base") == base
+            and result.get("source") == source and result.get("current") == current)
+
+
+def cached(path: Path, source: str, current: str, base: list | None = None) -> dict:
+    result = read_json(path)
+    if result.get("source") != source or result.get("current") != current:
+        return {}
+    if not isinstance(result.get("checked_at"), int) or not isinstance(result.get("available"), bool):
+        return {}
+    if "latest" not in result or "error" not in result:
+        return {}
+    latest, error = result["latest"], result["error"]
+    if latest is None:
+        return result if isinstance(error, str) and error and not result["available"] else {}
+    if error is not None or not current or not isinstance(latest, str) or not re.fullmatch(VERSION, latest):
+        return {}
+    pending = unfinished(result, source, current, base)
+    if result.get("install_pending") and not pending:
+        return {}
+    return result if result["available"] == (pending or version_key(latest) > version_key(current)) else {}
+
+
+def check(path: Path, source: str, current: str, max_age: int, base: list | None = None) -> dict:
+    pending = unfinished(read_json(path), source, current, base)
+    if max_age > 0:
+        previous = cached(path, source, current, base)
+        if previous.get("error"):
+            max_age = min(max_age, ERROR_MAX_AGE)
+        if previous and 0 <= int(time.time()) - previous["checked_at"] < max_age:
+            return previous
+    result = {"checked_at": int(time.time()), "current": current, "latest": None,
+              "available": False, "source": source, "error": None}
+    if pending:
+        result.update(install_pending=True, install_base=base)
+    try:
+        require_clone(source)
+        if not current:
+            raise ValueError("Missing or invalid version in install.json")
+        try:
+            refs = git(source, "ls-remote", "--tags", "origin", "v*")
+        except ValueError:
+            raise ValueError("Could not read release tags from origin. Check the remote and connection.") from None
+        versions = [m[1] for ref in refs.splitlines() if (m := TAG.fullmatch(ref.partition("\t")[2]))]
+        if not versions:
+            raise ValueError("No vX.Y.Z releases found on origin")
+        latest = max(versions, key=version_key)
+        result.update(latest=latest, available=pending or version_key(latest) > version_key(current))
+    except ERRORS as exc:
+        result["error"] = str(exc)
+    try:
+        write_cache(path, result)
+    except OSError as exc:
+        print(f"director-update: cannot save update.json: {exc}", file=sys.stderr)
+    return result
+
+
+def sections(text: str, current: str) -> dict:
+    releases = {}
+    release = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            release = None
+            match = HEADING.fullmatch(line.rstrip())
+            if match:
+                version, date = match.groups()
+                release = {"version": version, "date": date, "entries": [], "installed": version == current,
+                           "new": bool(current) and version_key(version) > version_key(current)}
+                releases[version] = release
+        elif release and line.startswith("- "):
+            entry = line[2:].strip()
+            prefix = COMMIT_PREFIX.match(entry)
+            if prefix:
+                if prefix[1].lower() in {"ci", "chore", "test", "build"}:
+                    continue
+                entry = entry[prefix.end():]
+            entry = COMMIT_SUFFIX.sub("", entry)
+            if entry:
+                release["entries"].append(entry)
+    return releases
+
+
+def changelog(path: Path, source: str, current: str, base: list | None = None) -> dict:
+    latest = cached(path, source, current, base).get("latest") or current
+    releases = {}
+    if source and os.path.isabs(source):
+        try:
+            releases = sections((Path(source) / "CHANGELOG.md").read_text(encoding="utf-8"), current)
+        except ERRORS:
+            pass
+        if current and version_key(latest) > version_key(current):
+            try:
+                require_clone(source)
+                git(source, "fetch", "--quiet", "origin", "main", "--tags")
+                remote = git(source, "show", "origin/main:CHANGELOG.md")
+                for version, release in sections(remote, current).items():
+                    releases.setdefault(version, release)
+            except ERRORS:
+                pass  # The installed copy is enough offline.
+    ordered = [releases[v] for v in sorted(releases, key=version_key, reverse=True)]
+    return {"current": current, "latest": latest, "releases": ordered}
+
+
+def diverged(source: str) -> str:
+    # Name the usual cause: local commits not on origin while origin moved on (a merge, a release commit).
+    try:
+        ahead, behind = (int(n) for n in git(source, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
+    except (*ERRORS, TypeError):
+        ahead = behind = 0
+    commits = "commit" if ahead == 1 else "commits"
+    if ahead and not behind:
+        return f"Nothing to update: origin has nothing new, and this clone has {ahead} local {commits} to push."
+    if ahead:
+        return (f"Cannot fast-forward from upstream. This clone has {ahead} local {commits} not on origin, which has "
+                f"{behind} new. Run git pull --rebase (or push yours first), then update.")
+    return "Cannot fast-forward from upstream. Check the upstream and branch history."
+
+
+def in_the_way(source: str, target: str) -> str | None:
+    """The first untracked or ignored file the update would overwrite. Git's own message is never shown."""
+    try:
+        added = git(source, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", target).split("\0")
+    except ERRORS:
+        return None
+    return next((name for name in added if name and os.path.lexists(os.path.join(source, name))), None)
+
+
+def at_commit(source: str, target: str) -> bool:
+    try:
+        return git(source, "rev-parse", "HEAD") == target
+    except ERRORS:
+        return False
+
+
+def merge_failure(source: str, target: str, error: ValueError) -> str:
+    if isinstance(error, TimedOut):
+        # The files it already wrote are not in the way: never tell the user to move them.
+        return ("Git needed over 15 seconds to apply the update and was stopped. The clone may hold part of it. "
+                "Run git pull there to see what is left, then ./install.sh.")
+    blocker = in_the_way(source, target)
+    if blocker:
+        return f"The untracked file {blocker} is in the way. Move it, then update."
+    return "Could not apply the update to this clone. Run git pull there to see why."
+
+
+def at_rest(term: dict, *, feed: bool) -> bool:
+    """Whether a lead or feed terminal that reports no status runs nothing but its own shell or feed loop.
+
+    The feed never reports a status. A lead's terminal has none once its agent has quit. The launcher of a
+    starting lead can hold the terminal's PID too, so its command must be a bare shell, as before Start lead.
+    """
+    front = term.get("foreground") or {}
+    argv = front.get("argv") or []
+    if term.get("status") is not None or not argv or not term.get("pid") or front.get("pid") != term["pid"]:
+        return False
+    if feed and argv[:2] == ["bash", "-c"]:
+        return True
+    shells = ("bash", os.path.basename(os.environ.get("SHELL") or "bash"))
+    return os.path.basename(argv[0]) in shells and argv[1:] in ([], ["-i"], ["-l"], ["--login"])
+
+
+def require_idle(data: Path, *, no_sessions=False) -> None:
+    """Scan all local projects, including hidden leads and pane-less devs. Fail closed."""
+    deadline = time.monotonic() + 10
+
+    def hc(*args):
+        env = os.environ.copy()
+        env.pop("HC_SCOPE", None)
+        env.pop("HC_TERMINAL_ID", None)
+        result = subprocess.run(["hc", *args, "--json"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=min(2, max(.01, deadline - time.monotonic())))
+        if result.returncode:
+            raise ValueError()
+        return json.loads(result.stdout)
+
+    def private(path):
+        try:
+            return json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return {}
+
+    reason = None
+    try:
+        leads = private(data / "leads.json")
+        terms = hc("ls")["terminals"]
+        if not isinstance(terms, list) or not isinstance(leads, dict):
+            raise ValueError()
+        for row in terms:
+            if row.get("state") in ("dead", "exited"):
+                continue
+            address = row.get("address") or row["name"]
+            term = hc("get", address)
+            if term["state"] in ("dead", "exited"):
+                continue
+            if term["state"] != "live" or (row.get("address") and term["address"] != address):
+                raise ValueError()
+            # Recovery can hold an installation from before this schema. In that case
+            # we cannot exclude live clients by inspecting Director labels alone.
+            if no_sessions and data.name != "director":
+                reason = "a session is running under an unverified installation"
+                break
+            labels = term.get("labels") or {}
+            markers = [labels.get("director.marker"), *(term.get("argv") or [])]
+            role = labels.get("director.role")
+            lead = (role == "lead" or any(str(m).startswith("director-lead-") for m in markers)
+                    or term.get("address", address) in leads)
+            feed = role == "feed" or any(str(m).startswith("director-feed-") for m in markers)
+            if not (role == "dev" or lead or feed):
+                continue
+            status = term.get("status") or {}
+            # A dev without a status is unknown, never at rest.
+            idle = (status.get("state") in ("idle", "done")
+                    or role != "dev" and at_rest(term, feed=feed and not lead))
+            if no_sessions or not idle or term.get("pending_send") or status.get("pending_send"):
+                reason = "a Director session is running" if no_sessions else "a Director session is busy"
+                break
+        if not no_sessions and (private(data / "ticket-queue.json").get("events") or any(
+                (private(p).get("claim") or {}).get("until", 0) > time.time()
+                for p in (data / "events").glob("*.json"))):
+            reason = "a send is pending"
+    except (*ERRORS, KeyError, TypeError, AttributeError, RecursionError):
+        reason = "could not verify Director sessions"
+    if reason:
+        raise ValueError(f"Update deferred, retry when idle ({reason}).")
+
+
+def installation_locks(data: Path, *, inherit=False, maintenance=False):
+    """The home gate survives the data rename. Never queue for it holding only the old lock."""
+    parent = data.parent
+    gate = parent / ".director-install.lock"
+    lock = data / "install.lock"
+    keys = ("_DIRECTOR_GATE_FD", "_DIRECTOR_LOCK_FD")
+    fds = [os.getenv(key) for key in keys] if inherit else [None, None]
+    if (fds[0] is None) != (fds[1] is None):
+        raise ValueError("Incomplete installation lock handoff")
+
+    def check_layout():
+        if (parent.is_symlink() or data.is_symlink() or (data / "install.json").is_symlink()
+                or (parent / ".director-migration").is_symlink()):
+            raise ValueError(f"Unsafe installation path: {data}")
+        if data.name != "director" and os.path.lexists(parent / "director"):
+            raise ValueError(f"Director data already exists. Check both installations in {parent}")
+        if not maintenance and os.path.lexists(parent / ".director-migration/active"):
+            raise ValueError("Upgrade in progress. Resume or roll back maintenance first.")
+
+    def acquire(path, inherited):
+        fd = (os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+              if inherited is None else int(inherited))
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or not os.path.samestat(info, path.lstat())):
+                raise ValueError(f"Wrong installation lock: {path}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if inherited is not None:
+                    raise
+                # Only for a person watching: Director shows this command's stderr as an error message.
+                if sys.stderr.isatty():
+                    print("Waiting for another Director installation to finish…", file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            if not os.path.samestat(info, path.lstat()):
+                raise ValueError(f"Changed installation lock: {path}")
+            return fd
+        except BaseException:
+            if inherited is None:
+                os.close(fd)
+            raise
+
+    check_layout()
+    parent.mkdir(parents=True, exist_ok=True)
+    first = acquire(gate, fds[0])
+    try:
+        check_layout()
+        if maintenance:
+            if not data.is_dir():
+                raise ValueError(f"Installation moved while acquiring locks: {data}")
+        else:
+            data.mkdir(exist_ok=True)
+        second = acquire(lock, fds[1])
+    except BaseException:
+        if fds[0] is None:
+            os.close(first)
+        raise
+    return first, second
+
+
+def target_commit(source: str) -> str:
+    branch = git(source, "branch", "--show-current")
+    try:
+        remote = git(source, "config", "--get", f"branch.{branch}.remote")
+    except ValueError:
+        raise ValueError(diverged(source)) from None
+    try:
+        git(source, "fetch", "--", remote)
+    except ValueError:
+        raise ValueError("Could not fetch updates. Check the remote and connection.") from None
+    try:
+        target = git(source, "rev-parse", "--verify", "@{upstream}^{commit}")
+        git(source, "merge-base", "--is-ancestor", "HEAD", target)
+    except ValueError:
+        raise ValueError(diverged(source)) from None
+    return target
+
+
+def require_newer(source: str, target: str, branch: str, current: str, latest: str | None) -> None:
+    """Refuse a branch that brings nothing while a release is offered: it would report an update that never happened."""
+    try:
+        version = git(source, "show", f"{target}:VERSION")
+    except ERRORS:
+        return
+    if (latest and current and re.fullmatch(VERSION, version) and version_key(version) <= version_key(current)
+            and version_key(version) < version_key(latest)):
+        raise ValueError(f"v{latest} is not on main yet. Try again later." if branch == "main" else
+                         f"This clone is on {branch}, which does not contain v{latest}. Switch to main, then update.")
+
+
+def namespace_change(source, previous, target):
+    def has_mod(commit):
+        return bool(git(source, "ls-tree", "--name-only", commit, "--", "mods/director/mod.json"))
+    return has_mod(previous) != has_mod(target)
+
+
+def apply(path: Path, source: str, current: str, manifest: dict, gate_fd: int, lock_fd: int) -> dict:
+    require_clone(source)
+    if not git(source, "branch", "--show-current"):
+        raise ValueError("Detached HEAD. Check out a branch before updating.")
+    if git(source, "status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("Uncommitted changes to tracked files. Commit or stash them before updating.")
+    # A previous pull may have skipped the automatic install or the install may have failed.
+    previous = manifest.get("commit") or git(source, "rev-parse", "HEAD")
+    if not isinstance(previous, str) or not re.fullmatch(r"[a-fA-F0-9]{4,64}", previous):
+        raise ValueError("Invalid commit in install.json")
+    flags = []
+    if manifest.get("mode") == "link":
+        flags.append("--link")
+    options = manifest.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("Invalid options in install.json")
+    if options.get("bin") is False:
+        flags.append("--no-bin")
+
+    if "--link" in flags:
+        require_idle(path.parent)
+    head = git(source, "rev-parse", "HEAD")
+    branch = git(source, "branch", "--show-current")
+    target = target_commit(source)
+    if (branch != git(source, "branch", "--show-current") or head != git(source, "rev-parse", "HEAD")
+            or git(source, "status", "--porcelain", "--untracked-files=no")):
+        raise ValueError("Checkout changed while fetching")
+    env = dict(os.environ, _DIRECTOR_GATE_FD=str(gate_fd), _DIRECTOR_LOCK_FD=str(lock_fd),
+               HERDR_APP_HOME=str(path.parents[2]))
+    if namespace_change(source, previous, target):
+        raise ValueError("The target uses a different installation schema. Review migration before changing the checkout.")
+    require_newer(source, target, branch, current, cached(path, source, current, install_base(manifest)).get("latest"))
+    if "--link" in flags:
+        require_idle(path.parent)
+    try:
+        git(source, "merge", "--ff-only", "--no-overwrite-ignore", target)
+    except ValueError as exc:
+        # Git moves HEAD once every file is written, then runs the user's post-merge hook. From there on, install.
+        if not at_commit(source, target):
+            raise ValueError(merge_failure(source, target, exc)) from None
+    changed = bool(git(source, "diff", "--name-only", previous, "HEAD", "--", "install.sh", "hooks", "migration"))
+    version = (Path(source) / "VERSION").read_text(encoding="utf-8").strip()
+    if not re.fullmatch(VERSION, version):
+        raise ValueError("Invalid VERSION after git pull")
+    if "--link" in flags:
+        # Until this install completes, a later check must keep offering it.
+        try:
+            write_cache(path, {"checked_at": int(time.time()), "current": version, "latest": version, "available": True,
+                               "source": source, "error": None, "install_pending": True,
+                               "install_base": install_base(manifest)})
+        except OSError:
+            pass  # A lost reminder must not stop the install.
+    # A GUI or shell may carry unrelated overrides. Use the installer's recorded destinations.
+    if manifest.get("files") or manifest.get("destinations"):
+        for key in ("DIRECTOR_BIN", "CLAUDE_SKILLS"):
+            env.pop(key, None)
+    result = subprocess.run(["./install.sh", *flags], cwd=source, env=env, pass_fds=(gate_fd, lock_fd), stdin=subprocess.DEVNULL,
+                            capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise ValueError(f"install.sh failed: {result.stderr.strip() or result.stdout.strip() or result.returncode}")
+    # An installer from a later release can move data. Never recreate the old cache tree.
+    if not os.path.samestat(os.fstat(lock_fd), (path.parent / "install.lock").lstat()):
+        raise ValueError("Installation changed during update. Skipping cache refresh.")
+    check(path, source, version, 0)
+    return {"from": current, "to": version, "installer_changed": changed, "restart_lead": True}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("check", help="compare the installed version with tags on origin")
+    p.add_argument("--max-age", type=int, default=86400, metavar="SECONDS", help="cache lifetime (default 86400)")
+    p.add_argument("--json", action="store_true", help="JSON is the default")
+    sub.add_parser("changelog", help="list installed and available release notes")
+    sub.add_parser("apply", help="fast-forward the clone and reinstall with the saved options")
+    args = parser.parse_args()
+    # Commands (including install.sh) must operate on the recorded clone, even from another Git worktree.
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        os.environ.pop(name, None)
+    data = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config/herdr-app").absolute() / "data/director"
+    try:
+        gate_fd, lock_fd = installation_locks(data)
+    except (OSError, ValueError) as exc:
+        print(f"director-update: cannot lock installation: {exc}", file=sys.stderr)
+        return 1
+    manifest = read_json(data / "install.json")
+    source = manifest.get("source")
+    current = installed_version(data, manifest)
+    if not isinstance(source, str):
+        source = ""
+    if not isinstance(current, str) or not re.fullmatch(VERSION, current):
+        current = ""
+    path = data / "update.json"
+    try:
+        if args.cmd == "check":
+            result = check(path, source, current, args.max_age, install_base(manifest))
+        elif args.cmd == "changelog":
+            result = changelog(path, source, current, install_base(manifest))
+        else:
+            result = apply(path, source, current, manifest, gate_fd, lock_fd)
+    except ERRORS as exc:
+        print(f"director-update: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def report_crash(error):
+    try:
+        import runpy
+        runpy.run_path(str(Path(__file__).resolve().with_name("director-issue")))["crash"](__file__, error)
+    except BaseException:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        report_crash(exc)
+        raise

@@ -1,0 +1,1981 @@
+#!/usr/bin/env python3
+"""Manage the project's tickets from any worktree (see CONTRACT.md)."""
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import runpy
+import secrets
+import stat
+import subprocess
+import sys
+import time
+from contextlib import nullcontext
+from datetime import date, datetime, timezone
+from graphlib import CycleError, TopologicalSorter
+from math import ceil
+from pathlib import Path
+
+log = logging.getLogger("director-ticket")
+
+ASSIGNEES = ("lead", "dev", "user")
+PHASES = ("preparing", "reviewing", "integrating", "fixing")
+STATUSES = ("backlog", "todo", "doing", "blocked", "review", "done", "canceled")
+CLOSED = ("done", "canceled")
+REASON_KINDS = {"blocked": "blocked", "canceled": "cancel"}  # statuses that require a comment
+TICKET_KINDS = ("change", "investigation")
+TRACKED = ("assignee", "status", "dev", "priority", "estimate_min", "depends_on", "kind")
+# Delivery order of the user's notifications, most urgent first.
+KINDS = ("now", "cancel", "pause", "blocked", "close", "resume", "reopen", "implement", "comment", "new")
+PICKUPS = ("new", "now", "reopen", "implement")
+DECISION_EVENTS = {"answer": "answered", "drop": "dropped"}
+DECISION_KINDS = ("user_choice", "external_wait")
+INTEGRATION_LEVELS = ("ask", "merge", "push", "auto")
+LEAD_DECISIONS = ("decided_by_lead", "reverted")
+OUTCOMES = ("interrupted", "not-working", "not-running", "unverified", "failed")
+DONE_SHOWN = 100  # closed tickets the view's board carries, most recently updated first
+# The user's work and requests, synced before they replace the old file so that a power cut is less likely to leave an
+# empty one. No guarantee on macOS: fsync does not flush the drive's own cache there (F_FULLFSYNC would).
+DURABLE = ("tickets.json", "ticket-queue.json")
+LEARNED_HEAD = "# What Director learned\n\n"
+
+
+class Refused(ValueError):
+    """A request the current state does not allow (exit 4)."""
+
+
+def gate_project(root: Path, data: Path | None = None, *, creating=False) -> None:
+    """Installed shell copies and the mod use the same private coordinator."""
+    data = data or Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config/herdr-app") / "data/director"
+    if os.path.lexists(data.parent / ".director-migration/active"):
+        raise ValueError("Director maintenance in progress")
+    helper = data / "migration/runtime.py"
+    if helper.is_file():
+        runpy.run_path(str(helper))["migrate"](data.parents[1], root, creating=creating)
+    elif (data.parent / ".director-migration/current").exists():
+        raise ValueError(f"Missing project migration helper: {helper}")
+
+
+def project_root(cwd: Path) -> Path:
+    root = main_checkout(cwd)
+    gate_project(root)
+    return root
+
+
+def main_checkout(cwd: Path) -> Path:
+    """The main working tree, also from a linked worktree, a submodule or a separate Git directory.
+
+    A bare repository has no main working tree: its tickets live beside it, as before. Outside Git, cwd.
+    """
+    def git(*args: str) -> list[str] | None:
+        res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+        return res.stdout.splitlines() if res.returncode == 0 and res.stdout.strip() else None
+
+    # Without a working tree (a bare repository or inside .git), Git still prints the first two before failing.
+    found = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-dir",
+                            "--git-common-dir", "--show-toplevel"], capture_output=True, text=True, check=False)
+    lines = found.stdout.splitlines()
+    if len(lines) != (2 if found.returncode else 3):
+        return cwd
+    git_dir, common, *top = lines
+    if git_dir == common:  # the main working tree itself (or a bare repository)
+        return Path(top[0]) if top else Path(common).parent
+    if Path(common).name == ".git":
+        return Path(common).parent
+    # A submodule or a separate Git directory: its main working tree is core.worktree, else Git's first entry.
+    configured = git("--git-dir", common, "config", "--get", "core.worktree")
+    if configured:
+        return (Path(common) / configured[0]).resolve()
+    listed = (git("worktree", "list", "--porcelain") or [""])
+    if listed[0].startswith("worktree ") and listed[0][9:] != common and "bare" not in listed[1:3]:
+        return Path(listed[0][9:])
+    return Path(common).parent
+
+
+class Folder:
+    """A directory opened once: reads, locks and replacements never follow a link inside it."""
+
+    def __init__(self, fd: int):
+        self.fd = fd
+
+    @classmethod
+    def metadata(cls, root: Path, create: bool) -> Folder | None:
+        """The project's .director directory (None when it does not exist). A linked one is refused."""
+        rfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if create:
+                if not os.path.lexists(root / ".director"):
+                    gate_project(root, creating=True)
+                try:
+                    os.mkdir(".director", 0o777, dir_fd=rfd)
+                except FileExistsError:
+                    pass
+            try:
+                return cls(os.open(".director", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rfd))
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"{root}/.director is a link or not a directory: refusing to use it") from exc
+                raise
+        finally:
+            os.close(rfd)
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+    def lock(self, exclusive: bool = True) -> None:
+        """Released when the folder is closed."""
+        fcntl.flock(self.fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+    def read(self, name: str, *, limit: int | None = None) -> str | None:
+        """A regular file's text, or None if missing. Links, FIFOs and devices are refused."""
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{name} is a link: refusing to read it") from exc
+            raise
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{name} is not a regular file")
+            if limit is None:
+                return f.read().decode("utf-8")
+            if info.st_nlink != 1:
+                raise ValueError(f"{name} has extra hard links")
+            data = f.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f"{name} exceeds {limit} bytes")
+            return data.decode("utf-8")
+
+    def write(self, name: str, text: str) -> None:
+        """Replace the whole file so readers always see a complete snapshot."""
+        tmp = f".{name}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                if name in DURABLE:
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):  # a disk without fsync
+                            raise
+            os.replace(tmp, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=self.fd)
+            except FileNotFoundError:
+                pass
+
+    def sweep(self, name: str) -> None:
+        """Remove what killed writers left. Every writer holds the exclusive lock, so with it these have no owner."""
+        for entry in os.listdir(self.fd):
+            if re.fullmatch(re.escape(f".{name}.") + r"[0-9a-f]{12}\.tmp", entry):
+                try:
+                    os.unlink(entry, dir_fd=self.fd)
+                except OSError:
+                    pass
+
+
+def load(text: str, where) -> object:
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"cannot read {where}: {exc}") from exc
+
+
+def parse_tickets(text: str | None, where: str) -> dict:
+    """Only a missing file starts a new sequence of IDs."""
+    if text is None:
+        return {"version": 1, "next": 1, "tickets": []}
+    data = load(text, where)
+    if (not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("tickets"), list)
+            or type(data.get("next")) is not int or data["next"] < 1
+            or not all(isinstance(t, dict) for t in data["tickets"])):
+        raise ValueError(f"invalid or unsupported ticket file: {where}")
+    for ticket in data["tickets"]:
+        if ticket.get("kind", "change") not in TICKET_KINDS:
+            raise ValueError(f"invalid kind for {ticket.get('id')} in {where}")
+        deps = ticket.get("depends_on", [])
+        if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps):
+            raise ValueError(f"invalid depends_on for {ticket.get('id')} in {where}")
+    check_decisions(data["tickets"])
+    return data
+
+
+def decisions(tickets: list[dict]):
+    for ticket in tickets:
+        for decision in ticket.get("decisions", []):
+            yield decision
+
+
+def check_decisions(tickets: list[dict]) -> None:
+    seen = set()
+    ids = {t.get("id") for t in tickets}
+    for owner in tickets:
+        if not isinstance(owner.get("decisions", []), list):
+            raise ValueError(f"invalid decisions on {owner.get('id')}")
+        for d in owner.get("decisions", []):
+            if not isinstance(d, dict) or not re.fullmatch(r"D-[1-9][0-9]*", str(d.get("id"))) or d["id"] in seen:
+                raise ValueError("invalid or duplicate decision ID")
+            seen.add(d["id"])
+            links, options = d.get("linked_tickets"), d.get("options")
+            if (not isinstance(links, list) or not links or links[0] != owner.get("id")
+                    or not set(links) <= ids or len(set(links)) != len(links)
+                    or not isinstance(options, list) or not options
+                    or not all(isinstance(o, dict) and valid_text(o.get("label")) and valid_text(o.get("cost"))
+                               for o in options)
+                    or not valid_text(d.get("question")) or not valid_text(d.get("why"))
+                    or d.get("kind") not in DECISION_KINDS or type(d.get("wait")) is not bool
+                    or type(d.get("revision")) is not int or d["revision"] < 1
+                    or d.get("status") not in ("open", "deferred", "answered", "dropped", *LEAD_DECISIONS)):
+                raise ValueError(f"invalid decision {d['id']}")
+            labels = {o["label"] for o in options}
+            keys = d.get("categories", [])
+            if (not isinstance(keys, list) or not all(valid_text(k) for k in keys)
+                    or ("integration" in keys and d.get("integration") not in INTEGRATION_LEVELS[1:])
+                    or ("integration" in d and "integration" not in keys)
+                    or ("user_limit" in d and not valid_text(d["user_limit"]))
+                    or not isinstance(d.get("history", []), list)):
+                raise ValueError(f"invalid decision metadata for {d['id']}")
+            if len(labels) != len(options) or d.get("recommended") not in labels:
+                raise ValueError("use distinct option labels and recommend one of them")
+            if d["status"] == "deferred":
+                date.fromisoformat(d["defer_until"])
+            if d["status"] in LEAD_DECISIONS:
+                if (d["wait"] or d["kind"] != "user_choice" or d.get("answer") != d["recommended"]
+                        or not valid_text(d.get("answered_at")) or d.get("created_at") != d["answered_at"]):
+                    raise ValueError("lead decisions must take the recommended option without waiting")
+                if d["status"] == "reverted" and (d.get("revert_ticket") not in ids or not d.get("reverted_at")):
+                    raise ValueError("missing revert ticket or timestamp")
+
+
+def valid_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 4000
+
+
+def current_decision(d: dict) -> dict:
+    if d["status"] == "deferred" and d["defer_until"] <= date.today().isoformat():
+        return dict(d, status="open", defer_until=None)
+    return d
+
+
+def decision_summary(d: dict) -> str:
+    detail = f"until {d['defer_until']}" if d["status"] == "deferred" else ""
+    if d["status"] == "answered":
+        detail = d["answer"] + (" · " + d["answer_text"] if d.get("answer_text") else "")
+    elif d["status"] in LEAD_DECISIONS:
+        detail = f"{d['answer']} at {d['answered_at']}"
+        if d["status"] == "reverted":
+            detail += f" · follow-up {d['revert_ticket']}"
+        elif d.get("acknowledged_at"):
+            detail += " · acknowledged"
+    options = " · ".join(f"{o['label']} ({o['cost']})" for o in d["options"])
+    if d.get("categories"):
+        detail += "  --category " + ",".join(d["categories"])
+    if d.get("integration"):
+        detail += " --integration " + d["integration"]
+    if d.get("user_limit"):
+        detail += "  User limit: " + d["user_limit"]
+    return (f"{d['id']}  rev {d['revision']}  {d['kind']}  {d['status']} {detail}  "
+            f"{', '.join(d['linked_tickets'])}  {d['question']}\n"
+            f"  {options}\n  Recommended: {d['recommended']} — {d['why']}")
+
+
+def unresolved(tickets: list[dict], ticket_id: str) -> list[str]:
+    return [d["id"] for d in decisions(tickets) if d["status"] in ("open", "deferred")
+            and ticket_id in d["linked_tickets"]]
+
+
+def check_ids(data: dict, where: str) -> None:
+    """Before any write: IDs are unique and next is above every allocated number."""
+    numbers = []
+    for ticket in data["tickets"]:
+        match = re.fullmatch(r"T-(\d+)", str(ticket.get("id")))
+        if not match:
+            raise ValueError(f"invalid ticket ID {ticket.get('id')!r} in {where}")
+        numbers.append(int(match[1]))
+    if len(set(numbers)) != len(numbers):
+        raise ValueError(f"duplicate ticket IDs in {where}: fix the file by hand")
+    if numbers and data["next"] <= max(numbers):
+        raise ValueError(f'"next" ({data["next"]}) is not above every ticket ID in {where}: fix the file by hand')
+
+
+def dependencies(tickets: list[dict], ticket_id: str, value: str) -> list[str]:
+    """Validate the replacement against the locked project snapshot, including closed tickets."""
+    if value.strip() == "none":
+        return []
+    ids = list(dict.fromkeys(part.strip() for part in value.split(",")))
+    graph = {t["id"]: t.get("depends_on", []) for t in tickets}
+    for dep in ids:
+        if dep == ticket_id:
+            raise ValueError(f"{ticket_id} cannot depend on itself")
+        if dep not in graph:
+            raise ValueError(f"unknown dependency {dep!r} in --depends-on")
+    graph[ticket_id] = ids
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        raise ValueError("dependency cycle: " + " → ".join(reversed(exc.args[1]))) from exc
+    return ids
+
+
+def dump(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def now() -> str:
+    """UTC with second precision, shared by every change in a command."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def elapsed(start: str | None, end: str | None) -> int:
+    """Seconds in a status interval. An unreadable interval should not hide the rest of the board."""
+    if not isinstance(start, str) or not isinstance(end, str):
+        return 0
+    try:
+        a = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        return max(0, int((b - a).total_seconds()))
+    except (ValueError, TypeError):
+        return 0
+
+
+def status_changes(ticket: dict):
+    for entry in (ticket.get("history") or []):
+        if isinstance(entry, dict) and entry.get("field") == "status":
+            yield entry.get("from"), entry.get("to"), entry.get("at")
+
+
+def spent_min(ticket: dict, stamp: str) -> int:
+    """Split doing intervals at pause boundaries. Round only the final sum."""
+    start = ticket.get("created_at")
+    doing = next((before for before, _, _ in status_changes(ticket)), ticket.get("status")) == "doing"
+    paused = False
+    seconds = 0
+    for entry in (ticket.get("history") or []):
+        if not isinstance(entry, dict) or entry.get("field") not in ("status", "paused", "resumed"):
+            continue
+        at = entry.get("at")
+        if doing and not paused:
+            seconds += elapsed(start, at)
+        if entry["field"] == "status":
+            doing = entry.get("to") == "doing"
+        else:
+            paused = entry["field"] == "paused"
+        start = at
+    if doing and not paused:
+        seconds += elapsed(start, ticket.get("paused_at") or stamp)
+    return seconds // 60
+
+
+class TicketIndex:
+    """Compute output fields from all tickets before applying list or board filters."""
+
+    def __init__(self, tickets: list[dict], stamp: str):
+        self.stamp = stamp
+        self.by_id = {t["id"]: t for t in tickets}
+        self.waits = {}
+        self.blocks = {}
+        for d in decisions(tickets):
+            if d["wait"] and d["status"] in ("open", "deferred"):
+                for link in d["linked_tickets"]:
+                    self.waits.setdefault(link, []).append(d["id"])
+        for ticket in tickets:
+            if ticket.get("status") not in CLOSED:
+                for dep in ticket.get("depends_on", []):
+                    self.blocks.setdefault(dep, []).append(ticket["id"])
+
+    def waiting_on(self, ticket: dict) -> list[str]:
+        waiting = [dep for dep in ticket.get("depends_on", []) if self.by_id.get(dep, {}).get("status") != "done"]
+        waiting.extend(self.waits.get(ticket["id"], []))
+        return waiting
+
+    def computed(self, ticket: dict) -> dict:
+        return {"activity": ticket.get("activity"), "spent_min": spent_min(ticket, self.stamp),
+                "waiting_on": self.waiting_on(ticket),
+                "blocks": self.blocks.get(ticket["id"], [])}
+
+
+def append_comment(ticket: dict, args: argparse.Namespace, stamp: str) -> None:
+    if args.comment is not None:
+        if args.by == "lead" and args.comment.startswith("Flagged:"):
+            # A mandate may start or stop within this same second.
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        ticket.setdefault("comments", []).append({"at": stamp, "by": args.by, "text": args.comment})
+    elif args.status in REASON_KINDS and (args.cmd == "add" or args.status != ticket.get("status")):
+        raise ValueError(f"--status {args.status} requires --comment TEXT")
+
+
+def notify(ticket: dict, kind: str) -> dict:
+    """A new user notification replaces any pending one under a new revision."""
+    revision = ticket.get("notify_rev") if type(ticket.get("notify_rev")) is int else 0
+    ticket["notify_lead"] = kind
+    ticket["notify_rev"] = revision + 1
+    return {"kind": kind, "revision": revision + 1}
+
+
+def add_ticket(data: dict, args: argparse.Namespace) -> tuple[dict, dict | None]:
+    """Allocate an ID from next. Initial values have no history."""
+    stamp = now()
+    if args.by == "user" and not args.title.strip():
+        raise Refused("Title is required")
+    ticket = {
+        "id": f'T-{data["next"]}', "title": args.title.strip() if args.by == "user" else args.title,
+        "detail": args.detail or "", "assignee": args.assignee or "lead", "status": args.status or "todo",
+        "kind": args.kind or "change", "dev": args.dev, "activity": None,
+        "created_at": stamp, "updated_at": stamp, "history": [],
+    }
+    append_comment(ticket, args, stamp)
+    if args.estimate_min is not None and args.estimate_min != "none":
+        ticket["estimate_min"] = args.estimate_min
+    if args.depends_on is not None:
+        deps = dependencies(data["tickets"], ticket["id"], args.depends_on)
+        if deps:
+            ticket["depends_on"] = deps
+    data["next"] += 1
+    data["tickets"].append(ticket)
+    if args.by != "user":
+        return ticket, None
+    ticket["created_by"] = "user"
+    if ticket["status"] == "backlog":
+        return ticket, None
+    return ticket, notify(ticket, REASON_KINDS.get(ticket["status"], "new"))
+
+
+def dev_number(value: str) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+        raise ValueError("expected a positive dev number")
+    return int(value)
+
+
+def live_dev_number(root: str, name: str) -> int | None:
+    """Best-effort lookup before taking the writer lock."""
+    term = "dr-" + name
+    try:
+        result = subprocess.run(["hc", "get", term, "--json"], capture_output=True, timeout=1, check=True)
+        info = json.loads(result.stdout)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        return None
+    labels = info.get("labels") if isinstance(info, dict) else None
+    if (not isinstance(labels, dict) or info.get("state") != "live" or info.get("name") != term
+            or labels.get("director.role") != "dev" or labels.get("director.project") != root
+            or labels.get("director.slug") != name or not labels.get("director.task")):
+        return None
+    try:
+        return dev_number(labels.get("director.number"))
+    except ValueError:
+        return None
+
+
+def set_dev_number(ticket: dict, number: int | None) -> bool:
+    """Change only the stored display number, without moving the ticket or notifying the lead."""
+    if number is None:
+        return ticket.pop("dev_number", None) is not None
+    if type(ticket.get("dev_number")) is int and ticket["dev_number"] == number:
+        return False
+    ticket["dev_number"] = number
+    return True
+
+
+def ticket_revision(ticket: dict) -> str:
+    """Hash the stored record. Even two edits in the same second can have different revisions."""
+    return hashlib.sha256(json.dumps(ticket, sort_keys=True).encode()).hexdigest()
+
+
+def check_guards(tickets: list[dict], ticket: dict, args: argparse.Namespace) -> None:
+    expected = {"status": args.if_status, "dev": args.if_dev, "assignee": args.if_assignee}
+    requires_unpaused = args.if_ready or any(v is not None for v in expected.values())
+    if not requires_unpaused and args.if_revision is None:
+        return
+    if ((requires_unpaused and ticket.get("paused_at"))
+            or any(v is not None and ticket.get(k) != v for k, v in expected.items())
+            or (args.if_revision is not None and args.if_revision != ticket_revision(ticket))
+            or (args.if_ready and TicketIndex(tickets, now()).waiting_on(ticket))):
+        raise Refused(f"{args.id} no longer matches the requested conditions")
+
+
+def update_ticket(ticket: dict, args: argparse.Namespace,
+                  pickup: dict | None = None) -> tuple[bool, dict | None, str | None]:
+    """Record actual changes, keeping history and extra fields. Only the user's changes notify the lead.
+
+    Returns (changed, notification, learned line).
+    """
+    stamp, by, user = now(), args.by, args.by == "user"
+    force = getattr(args, "priority", None) == "now"
+    paused = getattr(args, "paused", None)
+    previous_status = ticket.get("status")
+    if (user and args.cmd == "set" and args.kind == "change" and ticket.get("kind") == "investigation"
+            and previous_status == "review"):
+        raise Refused("Use Implement to approve this investigation")
+    append_comment(ticket, args, stamp)
+    if previous_status in CLOSED and (force or paused == "yes" or (user and paused is not None)):
+        raise Refused("Only open tickets can be forced now, paused or resumed")
+    if user and force:
+        if previous_status in ("backlog", "blocked") and args.status is None:
+            args.status = "todo"
+        paused = "no"  # Force now also resumes the ticket.
+    target = args.status or previous_status
+    if target in ("backlog", "blocked", *CLOSED):
+        if force or paused == "yes":
+            raise Refused(f"A {target} ticket cannot have priority now or be paused")
+        if target != "done":
+            args.priority = "none"
+        paused = "no"
+    if user and getattr(args, "title", None) is not None:
+        if not args.title.strip():
+            raise Refused("Title is required")
+        args.title = args.title.strip()
+    changes = []
+    for field in ("title", "detail", *TRACKED):
+        value = getattr(args, field, None)
+        if value is None:
+            continue
+        if field in ("dev", "priority", "estimate_min") and value == "none":
+            value = None
+        previous = ticket.get(field, {"detail": "", "depends_on": [], "kind": "change"}.get(field))
+        if previous == value:
+            continue
+        if field in TRACKED or user:
+            ticket["history"].append({"at": stamp, "by": by, "field": field, "from": previous, "to": value})
+        ticket[field] = value
+        changes.append(field)
+    status_to = ticket.get("status") if "status" in changes else None
+    new_round = (getattr(args, "new_round", False) or status_to in ("todo", "doing")
+                 or any(key in changes for key in ("dev", "assignee", "kind")))
+    reset_progress = new_round and "progress" in ticket
+    if reset_progress:
+        ticket["dev_round"] = ticket.get("dev_round", 1) + 1
+        for field in ("progress", "progress_at", "progress_by", "progress_dev", "progress_round"):
+            ticket.pop(field, None)
+    if ticket.get("kind") == "investigation" and ("kind" in changes or status_to == "doing"):
+        ticket.pop("investigation_report", None)  # Expect the new run's deliverable.
+    if status_to in CLOSED and isinstance(ticket.get("ci"), dict):
+        stop_ci(ticket["ci"])
+    pause_changed = paused is not None and (paused == "yes") != bool(ticket.get("paused_at"))
+    if pause_changed:
+        value = stamp if paused == "yes" else None
+        ticket["history"].append({"at": stamp, "by": by, "field": "paused" if value else "resumed",
+                                  "from": ticket.get("paused_at"), "to": value})
+        ticket["paused_at"] = value
+    changed = bool(changes) or pause_changed or args.comment is not None
+    event = None
+    if user:
+        if pickup and (target in (*CLOSED, "backlog") or ticket["assignee"] == "user"):
+            ticket["notify_lead"] = None  # Withdraw without acknowledging delivery.
+        elif args.cmd == "implement":
+            event = notify(ticket, "implement")
+        elif status_to == "backlog":
+            event = notify(ticket, "pause")  # Leave it alone without interrupting the dev.
+        elif status_to in REASON_KINDS:
+            event = notify(ticket, REASON_KINDS[status_to])
+        elif status_to == "done":
+            event = notify(ticket, "close")
+        elif status_to is not None and previous_status in CLOSED:
+            event = notify(ticket, "reopen")
+        elif force and (changed or ticket.get("notify_lead") != "now"):
+            # Force again after delivery queues another message without a fictitious priority change.
+            event = notify(ticket, "now")
+        elif status_to == "todo" and previous_status == "backlog":
+            event = notify(ticket, "new")
+        elif status_to in ("todo", "doing") and previous_status == "blocked":
+            event = notify(ticket, "resume")
+        elif pause_changed:
+            event = notify(ticket, "pause" if paused == "yes" else "resume")
+        elif pickup and "assignee" in changes:
+            event = notify(ticket, pickup["kind"])
+        elif args.comment and target != "backlog":
+            event = notify(ticket, "comment")
+    if changed or event:
+        ticket["updated_at"] = stamp
+    phase = getattr(args, "activity", None)
+    if phase is not None or status_to in ("blocked", *CLOSED):
+        activity = None
+        if phase in PHASES and target not in ("blocked", *CLOSED):
+            activity = {"by": "lead", "phase": phase, "at": stamp}
+        if ticket.get("activity") != activity:
+            ticket["activity"] = activity
+            changed = True
+    line = None
+    if user and "assignee" in changes:
+        entry = next(e for e in reversed(ticket["history"]) if e.get("field") == "assignee")
+        title = " ".join(ticket["title"].splitlines())
+        line = f'- {stamp[:10]} · "{title}": {entry["from"]} → {entry["to"]} (set by the user)\n'
+    if args.cmd == "set" and (args.dev_number is not None or "dev" in changes or args.dev == "none"):
+        changed |= set_dev_number(ticket, args.dev_number)
+    return changed or bool(event) or reset_progress, event, line
+
+
+def append_learned(meta: Folder, line: str) -> None:
+    text = meta.read("learned.md") or LEARNED_HEAD
+    meta.write("learned.md", text + ("" if text.endswith("\n") else "\n") + line)
+
+
+# What text output needs from a stored ticket, with a stand-in when a hand edit removed it.
+LISTED = {"title": "(no title)", "assignee": "?", "status": "?", "dev": None}
+SHOWN = {**LISTED, "detail": "", "created_at": "?", "updated_at": "?", "history": []}
+
+
+def printable(ticket: dict, fields: dict, where: str) -> dict:
+    """Name what is missing instead of failing: board and set accept the same file."""
+    missing = [k for k in fields if ticket.get(k) is None and (k != "dev" or k not in ticket)]
+    if missing:
+        log.warning("%s in %s has no %s", ticket["id"], where, ", ".join(missing))
+    return {**ticket, **{k: fields[k] for k in missing}}
+
+
+def with_ids(tickets: list[dict], where: str) -> list[dict]:
+    if any("id" not in t for t in tickets):
+        raise ValueError(f"a ticket has no ID in {where}: fix the file by hand")
+    return tickets
+
+
+def summary(ticket: dict, index: TicketIndex) -> str:
+    """One line per ticket, with the dev slug only when assigned."""
+    title = " ".join(ticket["title"].splitlines())
+    priority = "NOW  " if ticket.get("priority") == "now" else ""
+    paused = "PAUSED  " if ticket.get("paused_at") else ""
+    owner = f'{ticket["assignee"]:<4}'
+    activity = ticket.get("activity")
+    if isinstance(activity, dict) and activity.get("by") == "lead" and activity.get("phase") in PHASES:
+        owner += f'  lead:{activity["phase"]}'
+        if elapsed(activity.get("at"), index.stamp) >= 1800:
+            owner += " (stale)"
+    number = ticket.get("dev_number")
+    prefix = f"Dev #{number} · " if type(number) is int and number > 0 else "dev: "
+    dev = f'  ({prefix}{ticket["dev"]})' if ticket["dev"] else ""
+    details = [f'time in doing {ticket["spent_min"]}m']
+    if ticket.get("estimate_min") is not None:
+        details.insert(0, f'est {ticket["estimate_min"]}m')
+    if ticket.get("kind") == "investigation":
+        details.insert(0, "investigation")
+    if ticket.get("progress") is not None:
+        details.append(f'progress {ticket["progress"]}%')
+    if ticket["waiting_on"]:
+        details.append("waits on " + ", ".join(ticket["waiting_on"]))
+        for dep in ticket["waiting_on"]:
+            if index.by_id.get(dep, {}).get("status") == "canceled":
+                details.append(f"⚠ {dep} canceled")
+    return (f'{ticket["id"]}  {priority}{paused}{ticket["status"]:<6}  {owner}  {title}{dev}'
+            + "  " + " · ".join(details))
+
+
+def show(ticket: dict, index: TicketIndex) -> None:
+    """The list entry followed by the detail, timestamps and history."""
+    print(summary(ticket, index))
+    if ticket["blocks"]:
+        print("blocks " + ", ".join(ticket["blocks"]))
+    if ticket["detail"]:
+        print(ticket["detail"])
+    print(f'Created: {ticket["created_at"]}  Updated: {ticket["updated_at"]}')
+    for field in ("created_by", "priority", "paused_at", "notified_at", "investigation_report"):
+        if ticket.get(field) is not None:
+            print(f"{field}: {ticket[field]}")
+    ci = ticket.get("ci")
+    if isinstance(ci, dict):
+        print(f'CI {ci.get("state")} · {ci.get("revision")} · {ci.get("pr") or "no PR"}'
+              f' · checked {ci.get("checked_at") or "never"} · {"final" if ci.get("final") else "open"}')
+        for run in ci.get("failures", []):
+            print(f'  {run["name"]}  {run["link"]}')
+    for entry in ticket["history"]:
+        print(f'{entry["at"]}  {entry["by"]}  {entry["field"]}: {entry["from"]} → {entry["to"]}')
+    for d in decisions(list(index.by_id.values())):
+        if ticket["id"] in d["linked_tickets"]:
+            print(decision_summary(current_decision(d)))
+    for comment in ticket.get("comments", []):
+        print(f'{comment["at"]}  {comment["by"]}  comment: {comment["text"]}')
+
+
+# ---------------------------------------------------------------- the user's private delivery queue
+# Kept outside the checkout (the mod passes <appHome>/data/director/ticket-queue.json), so a tickets.json
+# that arrives with a pending notify_lead (clone, pull, checkout) can never make Director message the lead.
+
+
+class Queue:
+    """{"version": 1, "events": [{root, id, kind, revision, title, assignee, at, outcome?, comment?}]}."""
+
+    def __init__(self, path: Path):
+        if not path.is_absolute():
+            raise ValueError("--queue must be an absolute path")
+        self.path = path
+        self.fd: int | None = None
+
+    def __enter__(self) -> Queue:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(self.path.with_name(self.path.name + ".lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.dir = Folder(os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY))
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.dir.close()
+        os.close(self.fd)
+
+    def events(self) -> list[dict]:
+        # Mandates and notifications share one atomic write. Never discard an unreadable mandate.
+        text = self.dir.read(self.path.name)
+        self.data = load(text, self.path) if text is not None else {"version": 1, "events": []}
+        if (not isinstance(self.data, dict) or self.data.get("version") != 1
+                or not isinstance(self.data.get("events"), list) or not isinstance(self.data.get("away", {}), dict)):
+            raise ValueError(f"invalid private queue: {self.path}")
+        return [e for e in self.data["events"] if isinstance(e, dict)]
+
+    def save(self, events: list[dict]) -> None:
+        self.dir.write(self.path.name, dump({**self.data, "events": events}))
+
+
+def read_queue(path: Path, root: str) -> tuple[list[dict], set[str]]:
+    """Pending user events and tickets needed for return links. Never guess on a read failure."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return [], set()
+        events = [e for e in data["events"] if isinstance(e, dict)]
+        selected = {k for m in data.get("away", {}).get(root, []) for k in m["tickets"]}
+        return events, selected
+    except FileNotFoundError:
+        return [], set()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log.warning("ignoring the delivery queue %s: %s", path, exc)
+        return [], set()
+
+
+def matches(event: dict, ticket: dict | None) -> bool:
+    """The ticket still waits for exactly this notification."""
+    if (ticket is None or ticket.get("notify_lead") != event.get("kind")
+            or ticket.get("notify_rev") != event.get("revision")):
+        return False
+    status = ticket.get("status")
+    kind = event.get("kind")
+    if kind in PICKUPS:
+        return (ticket.get("assignee") in ("lead", "dev") and event.get("assignee") == ticket["assignee"]
+                and status in ("todo", "doing", "review") and not ticket.get("paused_at")
+                and (kind != "implement" or (ticket.get("kind") == "change" and status == "todo")))
+    if status == "backlog":
+        return kind == "pause"
+    if status in REASON_KINDS:
+        return kind in ("comment", REASON_KINDS[status])
+    return kind not in REASON_KINDS.values()  # The lead may already have moved the ticket on.
+
+
+def enqueue(queue: Queue, root: str, ticket: dict, event: dict | None, comment: str | None,
+            outcome: str | None = None) -> list[dict]:
+    """Replace or withdraw the pending event. Return the prior queue for rollback.
+
+    The new entry keeps the event it replaces: if the command dies before the ticket is saved, that is still
+    the current request (see next_event). Revisions tell the two apart, so a saved ticket never matches it.
+    """
+    previous = queue.events()
+    events = [e for e in previous if not (e.get("root") == root and e.get("id") == ticket["id"])]
+    if event:
+        entry = {"root": root, "id": ticket["id"], "kind": event["kind"], "revision": event["revision"],
+                 "title": ticket["title"], "assignee": ticket["assignee"], "at": now()}
+        if outcome:
+            entry["outcome"] = outcome
+        if comment:
+            entry["comment"] = comment
+        for old in previous:
+            if old.get("root") == root and old.get("id") == ticket["id"]:
+                # After an earlier crash, the current request is itself the kept one.
+                kept = next((e for e in (old, old.get("replaces"))
+                             if isinstance(e, dict) and e.get("revision") == event["revision"] - 1), None)
+                if kept:
+                    entry["replaces"] = {k: v for k, v in kept.items() if k != "replaces"}
+        events.append(entry)
+    queue.save(events)
+    return previous
+
+
+def save_user_request(meta: Folder, root: str, data: dict, queue: Queue, ticket: dict,
+                      event: dict | None, comment: str | None = None) -> None:
+    """With both locks held, keep the user action retryable if either write fails."""
+    previous = enqueue(queue, root, ticket, event, comment)
+    try:
+        meta.write("tickets.json", dump(data))
+    except OSError:
+        queue.save(previous)
+        raise
+
+
+# ---------------------------------------------------------------- private away mandates
+
+AWAY_EVENTS = ("away", "back")
+
+
+def away_status(m: dict) -> str:
+    if m["stopped_at"] is not None:
+        return "stopped"
+    return "active" if time.time() < m["until"] else "expired"
+
+
+def away_event(root: str, m: dict, kind: str) -> dict:
+    return dict(root=root, id=m["id"], kind=kind, revision=m["revision"], until=m["until"], assignee="user")
+
+
+def matches_away(event: dict, mandates: list[dict]) -> bool:
+    m = next((m for m in mandates if m["id"] == event.get("id")), None)
+    if not m or event.get("kind") not in AWAY_EVENTS:
+        return False
+    if event["kind"] == "away":
+        if m != mandates[-1] or away_status(m) != "active":
+            return False
+    elif m["stopped_at"] is None:
+        return False
+    expected = away_event(event["root"], m, event["kind"])
+    # The lead may have written the summary before receiving the user's Stop.
+    if m["summary"]:
+        expected["revision"] -= 1
+    return all(event.get(k) == v for k, v in expected.items())
+
+
+def ack_away(root: str, args: argparse.Namespace) -> int:
+    with Queue(args.queue) as q:
+        events = q.events()
+        target = (root, args.id, args.kind, args.revision)
+        found = [e for e in events if (e.get("root"), e.get("id"), e.get("kind"), e.get("revision")) == target]
+        if found:
+            q.save([e for e in events if e not in found])
+    print(json.dumps({"acked": bool(found)}))
+    return 0
+
+
+def away_snapshot(ticket: dict) -> str:
+    fields = [ticket.get(k) for k in ("id", "created_at", "title", "detail", "assignee")]
+    return hashlib.sha256(json.dumps(fields + [ticket.get("kind", "change")]).encode()).hexdigest()
+
+
+def away_tickets(meta: Folder, root: str) -> tuple[list[dict], dict]:
+    path = f"{root}/.director/tickets.json"
+    store = parse_tickets(meta.read("tickets.json"), path)
+    check_ids(store, path)
+    index = TicketIndex(store["tickets"], now())
+    ready = [dict(id=t["id"], title=t["title"], assignee=t["assignee"], kind=t.get("kind", "change"),
+                  snapshot=away_snapshot(t))
+             for t in store["tickets"] if t["status"] == "todo" and t["assignee"] in ("lead", "dev")
+             and not t.get("paused_at") and not index.waiting_on(t)]
+    return ready, index.by_id
+
+
+def away_flags(m: dict, tickets: dict) -> str:
+    """Include only review notes appended to selected tickets during this mandate."""
+    end = m["stopped_at"] or m["until"]
+    flags = []
+    for key in m["tickets"]:
+        for c in tickets.get(key, {}).get("comments") or []:
+            if not isinstance(c, dict) or c.get("by") != "lead" or not str(c.get("text")).startswith("Flagged:"):
+                continue
+            try:
+                at = datetime.fromisoformat(str(c.get("at")).replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            if m["started_at"] <= at < end:
+                flags.append(f"{key} · {c['text'].removeprefix('Flagged:').strip()}")
+    return "\n".join(flags)
+
+
+def away_command(root: str, path: Path, args: argparse.Namespace) -> dict:
+    if Path(root) in path.resolve().parents:
+        raise ValueError("Away mandates require private Herdr data outside the checkout.")
+    meta, ready, tickets, error = None, [], {}, None
+    try:
+        if args.action in ("start", "show", "summary"):
+            try:
+                meta = Folder.metadata(Path(root), False)
+                if meta:
+                    meta.lock(exclusive=False)
+                    ready, tickets = away_tickets(meta, root)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if args.action == "start":
+                    raise
+                error = f"Cannot read ready tickets: {exc}"  # Stop must remain available.
+        with Queue(path) as q:
+            events = q.events()
+            records = q.data.setdefault("away", {}).setdefault(root, [])
+            last = records[-1] if records else None
+            if args.action == "show":
+                for m in records:
+                    m["status"] = away_status(m)
+                    m["changed"] = [k for k in m["tickets"] if k not in tickets
+                                    or m["scope"][k]["snapshot"] != away_snapshot(tickets[k])]
+                return dict(root=root, mandates=records, ready=ready, error=error)
+            stamp = int(time.time())
+            if args.action == "start":
+                if last and away_status(last) == "active":
+                    raise Refused("Already away. Reopen the dialog to check the mandate.")
+                ids = args.tickets.split(",")
+                eligible = {t["id"]: t for t in ready}
+                if len(ids) != len(set(ids)) or not set(ids) <= eligible.keys():
+                    raise Refused("Select ready tickets only. Reopen the dialog to refresh the list.")
+                scope = {k: dict(title=eligible[k]["title"], snapshot=eligible[k]["snapshot"]) for k in ids}
+                if args.snapshots is not None and args.snapshots.split(",") != [scope[k]["snapshot"] for k in ids]:
+                    raise Refused("A ticket changed. Reopen the dialog to check its scope.")
+                if not stamp < args.until <= 253402300799:
+                    raise Refused("Choose an end time in the future.")
+                if not 1 <= args.max_concurrent <= 2**53 - 1:
+                    raise Refused("Enter a positive whole number of devs.")
+                if len(args.note) > 4000:
+                    raise Refused("Keep the note to 4,000 characters.")
+                number = int(last["id"][2:]) + 1 if last else 1
+                m = dict(id=f"M-{number}", revision=1, started_at=time.time(), until=args.until,
+                         tickets=ids, scope=scope, max_concurrent=args.max_concurrent, note=args.note,
+                         stopped_at=None, returned_at=None, summary=None)
+                records[:] = [old for old in records if not old["summary"]] + [m]
+            else:
+                m = next((m for m in records if m["id"] == args.id), None)
+                if not m or (args.action != "resume" and m["revision"] != args.revision):
+                    raise Refused("Mandate changed. Check its current revision.")
+                active = away_status(m) == "active"
+                if args.action == "stop":
+                    if not active:
+                        raise Refused("This mandate has ended.")
+                    m.update(stopped_at=time.time(), revision=m["revision"] + 1)
+                elif args.action == "resume":
+                    if active or m != last or m["returned_at"] is not None:
+                        raise Refused("Only the latest ended mandate can be resumed.")
+                    m["returned_at"] = stamp
+                elif args.action == "summary":
+                    if active or m["summary"]:
+                        raise Refused("A summary requires an ended mandate without a summary.")
+                    fields = {k: getattr(args, k).strip() for k in ("verified", "integrated", "failed", "decisions")}
+                    if not all(1 <= len(s) <= 4000 for s in fields.values()):
+                        raise Refused("Use 1 to 4,000 characters in each summary field.")
+                    flags = error or away_flags(m, tickets)
+                    if flags:
+                        fields["flagged"] = flags
+                    m.update(summary=fields, revision=m["revision"] + 1)
+            if args.action in ("start", "stop"):
+                events = [e for e in events if e.get("root") != root or e.get("kind") not in AWAY_EVENTS]
+                kind = "away" if args.action == "start" else "back"
+                events.append(dict(away_event(root, m, kind), at=now()))
+            q.save(events)
+            return dict(m, status=away_status(m))
+    finally:
+        if meta:
+            meta.close()
+
+
+# ---------------------------------------------------------------- decisions
+
+
+def decision_event(root: str, d: dict, kind: str) -> dict:
+    return {"root": root, "id": d["id"], "kind": kind, "revision": d["revision"],
+            "title": d["question"], "assignee": "user", "linked_tickets": d["linked_tickets"],
+            "answer": d.get("answer"), "answer_text": d.get("answer_text")}
+
+
+def matches_decision(event: dict, d: dict | None) -> bool:
+    kind = event.get("kind")
+    if not d or kind not in DECISION_EVENTS or d["status"] != DECISION_EVENTS[kind]:
+        return False
+    expected = decision_event(event["root"], d, kind)
+    return all(event.get(k) == v for k, v in expected.items())
+
+
+WAIT_EXCEPTIONS = ("Reserve --kind external_wait for steps only the user can perform (login, hardware, missing key). "
+                   "Use --user-limit only to quote an explicit user restriction. Neither is for approval, "
+                   "uncertainty, sensitivity or irreversibility.")
+
+
+def delegated(root: str, d: dict, args: argparse.Namespace, *, lead_question: bool = False) -> bool:
+    """Classify a lead question under the ticket lock. Never let take replace its scope."""
+    policy = runpy.run_path(str(Path(__file__).resolve().with_name("director-dev")))["decision_policy"]
+    enabled, _, level = policy(root)
+    if args.category is not None:
+        keys = list(dict.fromkeys(k.strip() for k in args.category.split(",")))
+        if "categories" in d and set(keys) != set(d["categories"]):
+            raise Refused("Cannot change a decision's categories.")
+        d["categories"] = keys
+    keys = d.get("categories", [])
+    if "integration" in keys:
+        needed = d.setdefault("integration", args.integration or "push")
+        if args.integration and args.integration != needed:
+            raise Refused("Cannot change the required integration level.")
+        if lead_question and level == "merge" and needed == "push":
+            raise Refused("Local integration. Report unpushed work without asking to push. "
+                          "Push only on explicit user request.")
+        # Older leads used --integration auto for flagged repository changes.
+        # Every level merges locally. Only Auto push covers a push.
+        enabled["integration"] = (enabled["repo_changes"] if needed == "auto" else
+                                  needed == "merge" or level == "push")
+    elif args.integration:
+        raise ValueError("--integration requires --category integration")
+    if keys:
+        for key in keys:
+            if key not in enabled:
+                raise ValueError(f"Unknown --category {key!r}. See director-dev decisions or use integration.")
+        return all(enabled[k] for k in keys)
+    if args.action == "take":
+        raise Refused("Supply --category for this older question. See director-dev decisions.")
+    if any(enabled.values()) and not all(enabled.values()):
+        raise Refused("Supply --category for every applicable key. See director-dev decisions. " + WAIT_EXCEPTIONS)
+    return all(enabled.values())
+
+
+def add_decision(root: str, tickets: list[dict], args: argparse.Namespace) -> dict:
+    links = list(dict.fromkeys([args.id] + ([x.strip() for x in args.link.split(",")] if args.link else [])))
+    by_id = {t["id"]: t for t in tickets}
+    for link in links:
+        if link not in by_id:
+            raise ValueError(f"unknown linked ticket: {link}")
+    number = 1 + max((int(d["id"][2:]) for d in decisions(tickets)), default=0)
+    d = {"id": f"D-{number}", "question": args.question,
+         "options": [{"label": label, "cost": cost} for label, cost in args.option],
+         "recommended": args.recommend, "why": args.why, "linked_tickets": links, "wait": args.wait,
+         "kind": args.kind, "status": "open", "revision": 1, "answer": None, "answer_text": None,
+         "answered_at": None, "defer_until": None}
+    if args.created_by == "user":
+        if args.decided_by_lead is not None:
+            raise ValueError("A Board question cannot be decided by the lead.")
+        d["created_by"] = "user"
+    if args.user_limit is not None:
+        if not valid_text(args.user_limit) or args.kind != "user_choice" or args.decided_by_lead is not None:
+            raise ValueError("--user-limit requires a nonempty quote on an open user choice. " + WAIT_EXCEPTIONS)
+        d["user_limit"] = args.user_limit.strip()
+    lead_question = (args.kind == "user_choice" and args.created_by == "lead"
+                     and args.user_limit is None and args.decided_by_lead is None)
+    if lead_question or args.category is not None or args.integration:
+        if delegated(root, d, args, lead_question=lead_question) and lead_question:
+            raise Refused("Already delegated. Use --decided-by-lead LABEL without --wait to record "
+                          "the recommendation and proceed. " + WAIT_EXCEPTIONS)
+    if args.decided_by_lead is not None:
+        stamp = now()
+        d.update(status="decided_by_lead", answer=args.decided_by_lead, created_at=stamp,
+                 answered_at=stamp, acknowledged_at=None)
+    by_id[args.id].setdefault("decisions", []).append(d)
+    check_decisions(tickets)
+    return d
+
+
+def take_decision(root: str, d: dict, args: argparse.Namespace) -> None:
+    if (d["revision"] != args.revision or current_decision(d)["status"] != "open"
+            or d["kind"] != "user_choice" or d.get("created_by", "lead") != "lead" or d.get("user_limit")):
+        raise Refused("Only a current open lead question without an explicit user limit can be taken.")
+    if not delegated(root, d, args):
+        raise Refused("Not delegated. Check director-dev decisions and director-dev integration.")
+    if args.why is not None and not valid_text(args.why):
+        raise ValueError("Supply a reason (1–4000 characters).")
+    stamp = now()
+    d.setdefault("history", []).append({k: d.get(k) for k in ("revision", "status", "wait", "why", "defer_until")})
+    d.update(status="decided_by_lead", revision=d["revision"] + 1, answer=d["recommended"],
+             why=args.why or d["why"], wait=False, defer_until=None, created_at=stamp, answered_at=stamp,
+             acknowledged_at=None)
+
+
+def resolve_decision(d: dict, args: argparse.Namespace) -> None:
+    if d["revision"] != args.revision or d["status"] not in ("open", "deferred"):
+        raise Refused(f"{d['id']} changed or was resolved. Review the latest decision before retrying.")
+    d.update(revision=d["revision"] + 1, defer_until=None)
+    if args.action == "drop":
+        d["status"] = "dropped"
+    elif args.defer_until is not None:
+        if args.option is not None or args.text is not None:
+            raise ValueError("defer without an answer")
+        if (not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", args.defer_until)
+                or date.fromisoformat(args.defer_until) <= date.today()):
+            raise ValueError("choose a future date (YYYY-MM-DD)")
+        d.update(status="deferred", defer_until=args.defer_until)
+    else:
+        if args.option is not None and args.option not in [o["label"] for o in d["options"]]:
+            raise Refused("unknown option for this decision")
+        if (args.text is not None or args.option is None) and not valid_text(args.text):
+            raise ValueError("choose an option or enter an answer (1–4000 characters)")
+        d.update(status="answered", answer=args.option or args.text, answered_at=now(),
+                 answer_text=args.text if args.option else None)
+
+
+def revert_ticket(data: dict, d: dict) -> tuple[dict, dict]:
+    options = "\n".join(f"- {o['label']} — {o['cost']}" for o in d["options"])
+    detail = (f"Original tickets: {', '.join(d['linked_tickets'])}\n"
+              f"Chosen by lead: {d['answer']} — {d['why']}\nOptions:\n{options}")
+    request = argparse.Namespace(cmd="add", by="user", title=f"Revert {d['id']}: {d['question']}",
+                                 detail=detail, assignee="dev", status="todo", kind="change",
+                                 dev=None, comment=None, estimate_min=None, depends_on=None)
+    ticket, event = add_ticket(data, request)
+    ticket.update(reverts_decision=d["id"], linked_tickets=d["linked_tickets"])
+    d.update(status="reverted", reverted_at=ticket["created_at"], revert_ticket=ticket["id"])
+    return ticket, event
+
+
+def write_decision(meta: Folder, root: str, data: dict, args: argparse.Namespace, queue: Queue | None) -> int:
+    tickets = data["tickets"]
+    if args.action == "add":
+        d = add_decision(root, tickets, args)
+    else:
+        d = next((d for d in decisions(tickets) if d["id"] == args.id), None)
+        if not d:
+            log.error("unknown decision: %s", args.id)
+            return 3
+        if args.action == "take":
+            take_decision(root, d, args)
+        elif args.action in ("ack", "revert"):
+            if (d["revision"] != args.revision or d["status"] != "decided_by_lead"
+                    or (args.action == "ack" and d.get("acknowledged_at"))):
+                raise Refused(f"{d['id']} changed or is no longer available for this action.")
+            d["revision"] += 1
+            if args.action == "ack":
+                d["acknowledged_at"] = now()
+        else:
+            resolve_decision(d, args)
+    owner = next(t for t in tickets if t["id"] == d["linked_tickets"][0])
+    owner["updated_at"] = now()
+    if args.action == "revert":
+        ticket, event = revert_ticket(data, d)
+        # Only the IDs are user input. Keep question text from the checkout out of terminal input.
+        with queue as q:
+            save_user_request(meta, root, data, q, dict(ticket, title=f"Revert {d['id']}"), event)
+    elif queue and d["status"] in DECISION_EVENTS.values():
+        # Write the queue first under both locks. If ticket replacement fails, next rejects the orphan.
+        with queue as q:
+            events = [e for e in q.events() if (e.get("root"), e.get("id")) != (root, d["id"])]
+            q.save(events + [dict(decision_event(root, d, args.action), at=now())])
+            meta.write("tickets.json", dump(data))
+    else:
+        meta.write("tickets.json", dump(data))
+    print(json.dumps(d, ensure_ascii=False) if args.json else d["id"])
+    return 0
+
+
+def ack_decision(queue: Queue, root: str, data: dict, args: argparse.Namespace) -> int:
+    d = next((d for d in decisions(data["tickets"]) if d["id"] == args.id), None)
+    with queue as q:
+        events = q.events()
+        target = (root, args.id, args.kind, args.revision)
+        found = [e for e in events if (e.get("root"), e.get("id"), e.get("kind"), e.get("revision")) == target]
+        if found:
+            q.save([e for e in events if e not in found])
+    print(json.dumps({"acked": any(matches_decision(e, d) for e in found)}))
+    return 0
+
+
+# ---------------------------------------------------------------- commands
+
+
+def investigation_report(meta: Folder, root: str, ticket: dict) -> dict:
+    """Resolve the deliverable on demand, never opening an arbitrary path from a checkout."""
+    investigation = ticket.get("kind") == "investigation"
+    saved = ticket.get("investigation_report")
+    dev = Path(saved).parent.name if isinstance(saved, str) else ticket.get("dev")
+    if (not investigation and not saved) or not isinstance(dev, str) or not re.fullmatch(r"[a-z0-9_-]+", dev):
+        raise Refused("Expected an investigation with a run slug")
+    directory = Path(root) / ".director" / "runs" / dev
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        runs = Folder(os.open("runs", flags, dir_fd=meta.fd))
+        try:
+            run = Folder(os.open(dev, flags, dir_fd=runs.fd))
+        finally:
+            runs.close()
+        try:
+            # Implementation can replace report.json. Until approval, bind the token to it as well.
+            manifest, path = None, saved
+            if investigation:
+                manifest = json.loads(run.read("report.json", limit=1_000_000) or "{}")
+                path = manifest.get("report") if isinstance(manifest, dict) else None
+                if saved is not None and path != saved:
+                    raise ValueError("report.json no longer references the reviewed report")
+            if (not isinstance(path, str) or Path(path).suffix.lower() != ".md"
+                    or path != str(directory / Path(path).name)):
+                raise ValueError("Expected an absolute Markdown path in the run folder")
+            text = run.read(Path(path).name, limit=1_000_000)
+            if not text or not text.strip() or "\0" in text:
+                raise ValueError("Missing or empty Markdown report")
+        finally:
+            run.close()
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"Cannot open investigation report: {exc}") from exc
+    token = hashlib.sha256(json.dumps([ticket, manifest, text], sort_keys=True).encode()).hexdigest()
+    return {"root": root, "report": path, "token": token}
+
+
+def remember_report(meta: Folder, root: str, ticket: dict) -> bool:
+    """Keep review possible even when the dev exited without a valid deliverable."""
+    if ticket.get("kind") != "investigation" or ticket.get("investigation_report"):
+        return False
+    try:
+        ticket["investigation_report"] = investigation_report(meta, root, ticket)["report"]
+    except ValueError:
+        return False
+    return True
+
+
+def approve_implementation(meta: Folder, root: str, data: dict, ticket: dict, token: str) -> None:
+    waiting = TicketIndex(data["tickets"], now()).computed(ticket)["waiting_on"]
+    if (ticket.get("kind") != "investigation" or ticket.get("status") != "review"
+            or ticket.get("paused_at") or waiting):
+        raise Refused("Implementation needs an unpaused review with no waiting dependencies")
+    report = investigation_report(meta, root, ticket)
+    if report["token"] != token:
+        raise Refused("Ticket or report changed. Review it again before confirming")
+    ticket["investigation_report"] = report["report"]
+
+
+def progress(meta: Folder, data: dict, args: argparse.Namespace) -> int:
+    """Update a dev's tickets together without reordering the board."""
+    if args.id is not None:
+        tickets = [t for t in data["tickets"] if t["id"] == args.id]
+        if not tickets:
+            log.error("unknown ticket: %s", args.id)
+            return 3
+        if args.dev and tickets[0].get("dev") != args.dev:
+            raise Refused(f"{args.id} is not bound to dev {args.dev}")
+    else:
+        tickets = [t for t in data["tickets"] if t.get("status") == "doing" and t.get("dev") == args.dev]
+        if not tickets:
+            raise ValueError(f"no doing tickets for dev {args.dev}")
+    stamp = now()
+    for ticket in tickets:
+        ticket.update(progress=max(0, min(100, args.pct)), progress_at=stamp,
+                      progress_by="dev" if args.dev else "lead", progress_dev=ticket.get("dev"),
+                      progress_round=ticket.get("dev_round", 1))
+    meta.write("tickets.json", dump(data))
+    if args.json:
+        index = TicketIndex(data["tickets"], stamp)
+        print(json.dumps([dict(t, **index.computed(t)) for t in tickets], ensure_ascii=False))
+    return 0
+
+
+CI_PR = re.compile(r"https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/pull/([1-9][0-9]*)")
+CI_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def local_ci_enabled(root: str, queue: Path | None = None) -> bool:
+    home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config" / "herdr-app"))
+    try:
+        return ci_enabled(queue.parent if queue else home / "data/director", root)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def set_ci(item: dict, revision: str, pr: str | None, enabled: bool) -> bool:
+    if item["status"] in CLOSED:
+        raise Refused("Reopen the ticket before setting a CI revision")
+    revision = revision.lower()
+    if not CI_SHA.fullmatch(revision):
+        raise ValueError("Enter the full 40-character commit SHA")
+    if pr is not None and not CI_PR.fullmatch(pr):
+        raise ValueError("Enter a GitHub pull request URL such as https://github.com/owner/repo/pull/42")
+    old = item.get("ci")
+    if isinstance(old, dict) and (old.get("revision"), old.get("pr")) == (revision, pr):
+        return False
+    item["ci"] = dict(revision=revision, pr=pr, started_at=now(), checked_at=None,
+                      state="pending" if enabled else "not_followed", final=False, failures=[])
+    return True
+
+
+def ci_expired(ci: dict) -> bool:
+    try:
+        start = datetime.strptime(ci["started_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        return not 0 <= (datetime.now(timezone.utc) - start).total_seconds() < 86400
+    except (ValueError, TypeError, KeyError):
+        return True
+
+
+def stop_ci(ci: dict) -> None:
+    ci["final"] = True
+    if ci.get("state") == "pending":
+        ci["state"] = "not_followed"
+
+
+def write_ci_results(root: str, snapshots: dict, result: dict, on_failure, save_events) -> None:
+    """Watcher callback. Re-read under the ticket writer lock after remote I/O."""
+    meta = Folder.metadata(Path(root), create=False)
+    if not meta:
+        return
+    try:
+        meta.lock()
+        path = f"{root}/.director/tickets.json"
+        data = parse_tickets(meta.read("tickets.json"), path)
+        check_ids(data, path)
+        changed = False
+        for item in data["tickets"]:
+            ci = item.get("ci")
+            if (not ci or snapshots.get(item["id"]) != ci or item.get("paused_at")
+                    or item["status"] not in ("review", "doing", "todo")):
+                continue
+            if ci_expired(ci):
+                stop_ci(ci)
+            else:
+                previous = {run["id"] for run in ci["failures"]}
+                if result.get("state") != "not_followed" or result.get("final") or not ci["failures"]:
+                    ci.update(result)
+                ci["checked_at"] = now()
+                for run in ci["failures"]:
+                    if run["id"] not in previous:
+                        on_failure(item, run)
+            changed = True
+        if changed:
+            # Persist hints first. A failed ticket write leaves them unclaimable until a fresh scan.
+            save_events()
+            meta.write("tickets.json", dump(data))
+    finally:
+        meta.close()
+
+
+def write_command(meta: Folder, root: str, args: argparse.Namespace) -> int:
+    """One locked read-modify-write of tickets.json."""
+    where = f"{root}/.director/tickets.json"
+    data = parse_tickets(meta.read("tickets.json"), where)
+    check_ids(data, where)
+    if args.cmd == "progress":
+        return progress(meta, data, args)
+    queue = Queue(args.queue) if getattr(args, "queue", None) else None
+    if args.cmd == "decide":
+        return write_decision(meta, root, data, args, queue)
+    if args.cmd == "ack" and args.kind in DECISION_EVENTS:
+        return ack_decision(queue, root, data, args)
+    if args.cmd == "add":
+        ticket, event = add_ticket(data, args)
+        if ticket["status"] == "review":
+            remember_report(meta, root, ticket)
+        if event and queue:
+            with queue as q:
+                save_user_request(meta, root, data, q, ticket, event, args.comment)
+        else:
+            meta.write("tickets.json", dump(data))
+        print(json.dumps(result(root, data, ticket, True, event, queue)) if args.json else ticket["id"])
+        return 0
+    ticket = next((t for t in data["tickets"] if t["id"] == args.id), None)
+    if ticket is None:
+        log.error("unknown ticket: %s", args.id)
+        return 3
+    if args.cmd == "ci":
+        enabled = local_ci_enabled(root)
+        if set_ci(ticket, args.revision, args.pr, enabled):
+            meta.write("tickets.json", dump(data))
+        print(json.dumps(dict(ticket["ci"], enabled=enabled)))
+        return 0
+    if args.cmd == "implement":
+        approve_implementation(meta, root, data, ticket, args.confirm)
+        changed, event, _ = update_ticket(ticket, args)
+        with queue as q:
+            save_user_request(meta, root, data, q, ticket, event)
+        print(json.dumps(result(root, data, ticket, changed, event, queue)))
+        return 0
+    if args.cmd == "enqueue":
+        if args.kind == "implement":
+            raise Refused("Use implement to approve an investigation")
+        event = {"kind": args.kind, "revision": args.revision, "assignee": ticket.get("assignee")}
+        if not matches(event, ticket):
+            raise Refused(f"{args.id} no longer waits for this {args.kind} notification")
+        with queue as q:
+            enqueue(q, root, ticket, event, args.comment, args.outcome)
+        return 0
+    if args.cmd == "ack":
+        # Only an event the user queued in this Herdr, and only its own revision.
+        with queue as q:
+            events = q.events()
+            rest, acked = [], False
+            for e in events:
+                if (e.get("root") == root and e.get("id") == args.id
+                        and e.get("kind") == args.kind and e.get("revision") == args.revision):
+                    acked |= matches(e, ticket)
+                else:
+                    rest.append(e)
+            if acked:
+                ticket["notify_lead"] = None
+                ticket["notified_at"] = now()
+                meta.write("tickets.json", dump(data))
+            if len(rest) < len(events):
+                q.save(rest)
+        print(json.dumps({"acked": acked}))
+        return 0
+    if args.cmd == "set":
+        check_guards(data["tickets"], ticket, args)
+        if args.depends_on is not None:
+            args.depends_on = dependencies(data["tickets"], args.id, args.depends_on)
+    # Check the private request against the pre-edit ticket under both locks. In particular,
+    # a checkout carrying notify_lead=implement must never manufacture user approval.
+    replacing = (args.by == "user" and ticket.get("notify_lead") in PICKUPS
+                 and (args.status in (*CLOSED, "backlog")
+                      or (getattr(args, "assignee", None) and args.assignee != ticket.get("assignee"))))
+    with queue if queue and args.by == "user" else nullcontext() as q:
+        pickup = None
+        if q and replacing:
+            pickup = next((e for e in q.events() if e.get("root") == root and e.get("id") == args.id
+                           and matches(e, ticket)), None)
+        # Capture a legacy review before the old slug is lost, including a combined conversion and handoff.
+        if args.cmd == "set" and (args.kind == "change" or
+                                  (args.dev is not None and "review" in (ticket.get("status"), args.status))):
+            remember_report(meta, root, ticket)
+        changed, event, line = update_ticket(ticket, args, pickup)
+        if args.cmd == "set":
+            if ticket.get("status") == "review" and (args.status or args.kind or args.dev):
+                changed |= remember_report(meta, root, ticket)
+            if args.ci_revision is not None:
+                changed |= set_ci(ticket, args.ci_revision, args.ci_pr, local_ci_enabled(root, args.queue))
+            elif args.ci_pr is not None:
+                raise ValueError("--ci-pr requires --ci-revision")
+        if q and (event or pickup):
+            entry, comment = ticket, args.comment
+            if pickup and event and event["kind"] == pickup["kind"]:
+                entry = dict(ticket, title=args.title or pickup["title"])
+                comment = comment or pickup.get("comment")
+            save_user_request(meta, root, data, q, entry, event, comment)
+        elif changed:
+            meta.write("tickets.json", dump(data))
+    if line:
+        try:
+            append_learned(meta, line)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{args.id} reassigned, but learned.md could not be updated: {exc}") from exc
+    remaining = unresolved(data["tickets"], args.id) if args.status in CLOSED else []
+    if remaining:
+        log.warning("%s closed. Decisions still unresolved: %s", args.id, ", ".join(remaining))
+    if args.json:
+        out = result(root, data, ticket, changed, event, queue)
+        if remaining:
+            out["unresolved_decisions"] = remaining
+        print(json.dumps(out))
+    return 0
+
+
+def result(root: str, data: dict, ticket: dict, changed: bool, event: dict | None, queue: Queue | None) -> dict:
+    index = TicketIndex(data["tickets"], now())
+    return {"id": ticket["id"], "root": root, "changed": changed, "notify": event,
+            "queued": bool(event and queue), "dev": ticket.get("dev"),
+            **({"dev_number": ticket["dev_number"]} if "dev_number" in ticket else {}), **index.computed(ticket)}
+
+
+def next_event(meta: Folder | None, root: str, args: argparse.Namespace) -> int:
+    """The first deliverable event of this project, or null. Undeliverable events of this project are dropped."""
+    with Queue(args.queue) as q:
+        events = q.events()
+        ours = [e for e in events if e.get("root") == root]
+        # A broken ticket file must not suppress a Stop. These events are entirely private.
+        mandates = q.data.get("away", {}).get(root, [])
+        for event in ours:
+            if event.get("kind") in AWAY_EVENTS and matches_away(event, mandates):
+                print(json.dumps({key: event[key] for key in ("id", "kind", "revision", "assignee", "until")}))
+                return 0
+        data = parse_tickets(meta.read("tickets.json") if meta else None, f"{root}/.director/tickets.json")
+        by_id = {t.get("id"): t for t in data["tickets"]}
+        by_decision = {d["id"]: d for d in decisions(data["tickets"])}
+        live = []
+        for event in ours:
+            old = event.get("replaces")
+            # Its ticket was never saved: the request it replaced is still the current one.
+            if (not matches(event, by_id.get(event.get("id"))) and isinstance(old, dict)
+                    and (old.get("root"), old.get("id")) == (root, event.get("id"))):
+                event = old
+            if matches(event, by_id.get(event.get("id"))) and event.get("kind") in KINDS:
+                live.append(event)
+        live.extend(e for e in ours if matches_decision(e, by_decision.get(e.get("id"))))
+        if len(live) != len(ours) or any(e not in ours for e in live):
+            q.save([e for e in events if e.get("root") != root] + live)
+    order = {t.get("id"): i for i, t in enumerate(data["tickets"])}
+    live.sort(key=lambda e: (len(KINDS), e.get("at", "")) if e["kind"] in DECISION_EVENTS
+              else (KINDS.index(e["kind"]), by_id[e["id"]].get("created_at", ""), order[e["id"]]))
+    first = live[0] if live else None
+    fields = ("id", "kind", "revision", "title", "assignee", "outcome")
+    if first and first["kind"] in DECISION_EVENTS:
+        fields += ("linked_tickets", "answer", "answer_text")
+    if first and "comment" in first:
+        fields += ("comment",)
+    print(json.dumps(first and {k: first.get(k) for k in fields}, ensure_ascii=False))
+    return 0
+
+
+def event_path(directory: Path, root: str) -> Path:
+    return directory / "events" / (hashlib.sha256(root.encode()).hexdigest() + ".json")
+
+
+def watch_settings(directory: Path, root: str) -> dict:
+    try:
+        projects = json.loads((directory / "state.json").read_text(encoding="utf-8")).get("projects", {})
+    except FileNotFoundError:
+        return {}
+    key = root if root in projects else next((k for k in projects if os.path.expanduser(k).rstrip("/") == root), root)
+    return projects.get(key, {}).get("lead", {})
+
+
+def watch_enabled(directory: Path, root: str) -> bool:
+    return watch_settings(directory, root).get("watch", True) is True
+
+
+def ci_enabled(directory: Path, root: str) -> bool:
+    lead = watch_settings(directory, root)
+    return lead.get("watch", True) is True and lead.get("follow_ci") is True
+
+
+def watch_status(directory: Path, root: str) -> dict:
+    try:
+        enabled = watch_enabled(directory, root)
+        path = event_path(directory, root)
+        try:
+            folder = Folder(os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+        except FileNotFoundError:
+            data = {}
+        else:
+            try:
+                data = json.loads(folder.read(path.name) or "{}")
+            finally:
+                folder.close()
+        if data and (data.get("version") != 1 or data.get("root") != root):
+            raise ValueError("invalid event queue")
+        return {"enabled": enabled, "pending": len(data.get("events", [])), "last_woken": data.get("last_woken")}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"error": True}  # Keep the Board usable even if the private queue needs repair.
+
+
+def board(meta: Folder | None, root: str, args: argparse.Namespace) -> int:
+    """What the Tickets view shows, bounded: no history and only the most recently updated closed tickets."""
+    where = f"{root}/.director/tickets.json"
+    data = parse_tickets(meta.read("tickets.json") if meta else None, where)
+    with_ids(data["tickets"], where)
+    queued, selected = read_queue(args.queue, root) if args.queue else ([], set())
+    done = sorted((t for t in data["tickets"] if t.get("status") in CLOSED and not t.get("notify_lead")
+                   and not any(d["status"] in ("open", "deferred", *LEAD_DECISIONS)
+                               for d in t.get("decisions", []))),
+                  key=lambda t: str(t.get("updated_at", "")), reverse=True)
+    dropped = {t["id"] for t in done[args.done:]} - selected
+    tickets = []
+    index = TicketIndex(data["tickets"], now())
+    omitted = {}
+    following = None
+    for ticket in data["tickets"]:
+        if ticket["id"] in dropped:
+            continue
+        item = {k: v for k, v in ticket.items() if k != "history"}
+        # The Dev Team cards also consume this snapshot, independently of the ticket renderer.
+        if (item.get("assignee") != "dev" or not item.get("dev") or item.get("progress_dev") != item["dev"]
+                or item.get("progress_by") not in ("dev", "lead")
+                or item.get("progress_round") != item.get("dev_round", 1)):
+            item.pop("progress", None)
+        item.setdefault("kind", "change")
+        item.update(index.computed(ticket))
+        if isinstance(item.get("ci"), dict) and item["ci"].get("state") == "pending":
+            if following is None:
+                following = local_ci_enabled(root, args.queue)
+            if not following:
+                item["ci"] = dict(item["ci"], state="not_followed")
+        if "decisions" in item:
+            item["decisions"] = [current_decision(d) for d in item["decisions"]]
+        for dep in ticket.get("depends_on", []):
+            if dep in dropped:
+                target = index.by_id[dep]
+                omitted[dep] = {"title": target["title"], "status": target["status"]}
+        if ticket.get("notify_lead"):
+            item["notify_queued"] = any(e.get("root") == root and e.get("id") == ticket.get("id")
+                                        and matches(e, ticket) for e in queued)
+        tickets.append(item)
+    out = {"root": root, "path": f"{root}/.director/tickets.json", "tickets": tickets, "omitted_done": len(dropped)}
+    if args.queue:
+        out["watch"] = watch_status(args.queue.parent, root)
+    if omitted:
+        out["omitted_dependencies"] = omitted
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def ticket_flow(ticket: dict) -> dict:
+    """Measure a done ticket, including all review rounds but only the initial queue."""
+    created = start = done = ticket.get("created_at")
+    queue = review = rework = 0
+    started = False
+    for before, after, at in status_changes(ticket):
+        if before == "todo" and not started:
+            queue += elapsed(start, at)
+        if before == "doing" or after == "doing":
+            started = True
+        if before == "review":
+            review += elapsed(start, at)
+            if after in ("doing", "todo"):
+                rework += 1
+        if after == "done":
+            done = at
+        start = at
+    return {"lead_min": elapsed(created, done) // 60, "queue_min": queue // 60 if started else None,
+            "review_min": review // 60, "rework": rework}
+
+
+def flow_summary(rows: list[dict]) -> dict:
+    from statistics import median  # slow to import, and only stats needs it
+
+    count = len(rows)
+    leads = sorted(row["lead_min"] for row in rows)
+    queues = [row["queue_min"] for row in rows if row["queue_min"] is not None]
+    lead = int(median(leads)) if count else None
+    review = int(median(row["review_min"] for row in rows)) if count else None
+    reworked = sum(row["rework"] > 0 for row in rows)
+    return {"count": count, "median_lead_min": lead,
+            "p90_lead_min": leads[ceil(0.9 * count) - 1] if count >= 5 else None,
+            "median_queue_min": int(median(queues)) if queues else None,
+            "median_review_min": review, "review_share": review / lead if lead else None,
+            "rework_count": reworked, "rework_rate": reworked / count if count else None}
+
+
+def stats(tickets: list[dict], as_json: bool) -> None:
+    from statistics import median
+
+    rows = []
+    stamp = now()
+    for ticket in tickets:
+        if ticket.get("status") != "done":
+            continue
+        estimate = ticket.get("estimate_min")
+        spent = spent_min(ticket, stamp)
+        ratio = spent / estimate if type(estimate) is int and estimate > 0 and spent else None
+        rows.append({"id": ticket["id"], "title": ticket["title"], "estimate_min": estimate,
+                     "spent_min": spent, "ratio": ratio, **ticket_flow(ticket)})
+    ratios = [row["ratio"] for row in rows if row["ratio"] is not None]
+    typical = median(ratios) if ratios else None
+    multiplier = typical if ratios else 1
+    flow = flow_summary(rows)
+    if as_json:
+        print(json.dumps({"tickets": rows, "summary": {"count": len(ratios), "median_ratio": typical,
+                                                       "multiplier": multiplier, "flow": flow}}, ensure_ascii=False))
+        return
+
+    def minutes(value: int | None) -> str:
+        return f"{value}m" if value is not None else "n/a"
+
+    for row in rows:
+        title = " ".join(row["title"].splitlines())
+        ratio = f'{row["ratio"]:.2f}' if row["ratio"] is not None else "n/a"
+        print(f'{row["id"]}  {title}  est {minutes(row["estimate_min"])} · time in doing {row["spent_min"]}m'
+              f' · ratio {ratio} · lead {row["lead_min"]}m · queue {minutes(row["queue_min"])}'
+              f' · review wait {row["review_min"]}m · rework {row["rework"]}')
+    ratio = f"{typical:.2f}" if ratios else "n/a"
+    print(f"Count {len(ratios)} · median ratio {ratio} · suggested multiplier {multiplier:.2f}")
+    if not rows:
+        print("Flow · no done tickets")
+        return
+    p90 = f' (p90 {flow["p90_lead_min"]}m)' if flow["p90_lead_min"] is not None else ""
+    share = f' · {flow["review_share"]:.0%} of lead time' if flow["review_share"] is not None else ""
+    print(f'Flow · median lead {minutes(flow["median_lead_min"])}{p90} · queue {minutes(flow["median_queue_min"])}'
+          f' · review wait {minutes(flow["median_review_min"])}{share}'
+          f' · rework {flow["rework_count"]}/{len(rows)} ({flow["rework_rate"]:.0%})')
+
+
+def read_command(meta: Folder | None, root: str, args: argparse.Namespace) -> int:
+    """list, stats and show."""
+    where = f"{root}/.director/tickets.json"
+    data = parse_tickets(meta.read("tickets.json") if meta else None, where)
+    tickets = data["tickets"]
+    for ticket in tickets:
+        if args.cmd in ("list", "show") and args.json and args.with_revision:
+            ticket["revision"] = ticket_revision(ticket)
+        if "decisions" in ticket:
+            ticket["decisions"] = [current_decision(d) for d in ticket["decisions"]]
+    if args.cmd == "decide":
+        rows = [d for d in decisions(tickets) if args.all or d["status"] == "open"]
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False))
+        else:
+            for d in rows:
+                print(decision_summary(d))
+        return 0
+    if args.cmd == "stats":
+        stats(tickets, args.json)
+        return 0
+    index = TicketIndex(with_ids(tickets, where), now())
+    if args.cmd == "list":
+        if not args.all:
+            hidden = CLOSED if args.json else ("backlog", *CLOSED)
+            tickets = [t for t in tickets if t.get("status") not in hidden]
+        tickets = sorted(tickets, key=lambda t: t.get("priority") != "now")
+        for ticket in tickets:
+            ticket.setdefault("kind", "change")
+            ticket.update(index.computed(ticket))
+        if args.json:
+            print(json.dumps(tickets, ensure_ascii=False))
+        else:
+            for ticket in tickets:
+                print(summary(printable(ticket, LISTED, where), index))
+        return 0
+    ticket = index.by_id.get(args.id)
+    if ticket is None:
+        log.error("unknown ticket: %s", args.id)
+        return 3
+    if args.cmd == "report":
+        print(json.dumps(investigation_report(meta, root, ticket)))
+        return 0
+    ticket.setdefault("kind", "change")
+    ticket.update(index.computed(ticket))
+    if args.json:
+        print(json.dumps(ticket, ensure_ascii=False))
+    else:
+        show(printable(ticket, SHOWN, where), index)
+    return 0
+
+
+def validate_slug(value: str) -> str:
+    if len(value) > 29:
+        raise ValueError("dev slug must be at most 29 characters to fit the terminal name")
+    if not re.fullmatch(r"[a-z0-9_-]+", value) or value.strip("-") != value:
+        raise ValueError("expected a dev slug using a-z, 0-9, _ or - without leading or trailing hyphens")
+    return value
+
+
+def slug(value: str) -> str:
+    try:
+        return validate_slug(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def branch_slug(cwd: Path) -> str:
+    res = subprocess.run(["git", "-C", str(cwd), "symbolic-ref", "--quiet", "HEAD"],
+                         capture_output=True, text=True, check=False)
+    match = re.fullmatch(r"refs/heads/director/([a-z0-9_-]+)", res.stdout.strip())
+    if not match:
+        raise ValueError("progress needs a director/<slug> branch or --ticket ID")
+    return validate_slug(match[1])
+
+
+def estimate(value: str) -> int | str:
+    if value == "none":
+        return value
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+        raise argparse.ArgumentTypeError("expected positive minutes or none")
+    return int(value)
+
+
+def revision(value: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", value):
+        raise argparse.ArgumentTypeError("expected a positive revision")
+    return int(value)
+
+
+def parser() -> argparse.ArgumentParser:
+    """Accept --root both before and after the command."""
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", type=Path, metavar="DIR")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    decide = sub.add_parser("decide", help="manage Board decisions")
+    decide.add_argument("--root", type=Path, default=argparse.SUPPRESS)
+    actions = decide.add_subparsers(dest="action", required=True)
+    for action in ("add", "list", "take", "answer", "drop", "ack", "revert"):
+        p = actions.add_parser(action)
+        p.add_argument("--root", type=Path, default=argparse.SUPPRESS)
+        p.add_argument("--json", action="store_true")
+        if action in ("add", "take"):
+            p.add_argument("--category", metavar="KEY[,KEY...]", help="all relevant director-dev decisions keys or integration")
+            p.add_argument("--integration", choices=INTEGRATION_LEVELS[1:], metavar="{merge,push}",
+                           help="required level for integration (default push)")
+        if action == "list":
+            p.add_argument("--all", action="store_true")
+        elif action == "add":
+            p.epilog = WAIT_EXCEPTIONS
+            p.add_argument("--by", dest="created_by", choices=("lead", "user"), default="lead", help=argparse.SUPPRESS)
+            p.add_argument("--user-limit", metavar="QUOTE", help="explicit user restriction on this question")
+            p.add_argument("id", metavar="TICKET")
+            p.add_argument("question")
+            p.add_argument("--option", nargs=2, action="append", required=True, metavar=("LABEL", "COST"))
+            p.add_argument("--recommend", required=True, metavar="LABEL")
+            p.add_argument("--why", required=True)
+            p.add_argument("--link", metavar="T-2,T-3")
+            p.add_argument("--wait", action="store_true", help="mark linked tickets as waiting")
+            p.add_argument("--decided-by-lead", metavar="LABEL", help="record the recommended choice without waiting")
+            p.add_argument("--kind", choices=DECISION_KINDS, default="user_choice")
+        else:
+            p.add_argument("id", metavar="DECISION")
+            p.add_argument("--revision", type=revision, required=True)
+            if action == "take":
+                p.add_argument("--why", help="reason for adopting the recommendation")
+            else:
+                p.add_argument("--queue", type=Path, metavar="FILE", required=action == "revert")
+            if action == "answer":
+                p.add_argument("--option", metavar="LABEL")
+                p.add_argument("--text")
+                p.add_argument("--defer-until", metavar="YYYY-MM-DD")
+    for cmd in ("add", "list", "show", "set", "done", "comment", "progress", "stats",
+                "learned", "board", "next", "enqueue", "ack", "report", "implement", "ci"):
+        p = sub.add_parser(cmd)
+        p.add_argument("--root", type=Path, default=argparse.SUPPRESS, metavar="DIR")
+        if cmd in ("show", "set", "done", "comment", "enqueue", "ack", "report", "implement", "ci"):
+            p.add_argument("id", metavar="ID")
+        if cmd == "ci":
+            p.add_argument("--revision", required=True, metavar="SHA")
+            p.add_argument("--pr", metavar="URL")
+        if cmd == "implement":
+            p.add_argument("--confirm", required=True, help="token from report ID after explicit user approval")
+            p.set_defaults(by="user", kind="change", status="todo", comment=None, json=True)
+        if cmd in ("add", "set"):
+            p.add_argument("--kind", choices=TICKET_KINDS)
+            p.add_argument("title" if cmd == "add" else "--title")
+            p.add_argument("--detail")
+            p.add_argument("--assignee", choices=ASSIGNEES)
+            p.add_argument("--status", choices=STATUSES, help="blocked and canceled require --comment")
+            p.add_argument("--dev", type=slug, metavar="SLUG" if cmd == "add" else "SLUG|none")
+            p.add_argument("--estimate", dest="estimate_min", type=estimate, metavar="MINUTES|none")
+            p.add_argument("--depends-on", metavar="ID[,ID...]|none", help="replace or clear ticket dependencies")
+        if cmd in ("add", "set", "enqueue"):
+            p.add_argument("--comment", metavar="TEXT")
+        if cmd == "comment":
+            p.add_argument("text", nargs="+", metavar="TEXT")
+            p.set_defaults(status=None)
+        if cmd == "progress":
+            p.add_argument("pct", type=int, metavar="PCT")
+            p.add_argument("--ticket", dest="id", metavar="ID", help="otherwise use doing tickets on director/<slug>")
+        if cmd == "set":
+            p.add_argument("--activity", choices=(*PHASES, "none"))
+            p.add_argument("--if-status", choices=STATUSES, help="require this status and an unpaused ticket")
+            p.add_argument("--if-dev", type=slug, metavar="SLUG")
+            p.add_argument("--if-assignee", choices=ASSIGNEES)
+            p.add_argument("--if-revision", help="revision from list or show --json --with-revision")
+            p.add_argument("--if-ready", action="store_true", help="require no pause or outstanding waits")
+            p.add_argument("--dev-number", type=dev_number, help=argparse.SUPPRESS)
+            p.add_argument("--new-round", action="store_true", help=argparse.SUPPRESS)
+            p.add_argument("--ci-revision", metavar="SHA")
+            p.add_argument("--ci-pr", metavar="URL")
+            p.add_argument("--priority", choices=("now", "none"),
+                           help="with --by user, now also moves a backlog or blocked ticket to todo")
+            p.add_argument("--paused", choices=("yes", "no"))
+        if cmd in ("add", "set", "done", "comment"):
+            p.add_argument("--by", choices=ASSIGNEES if cmd == "comment" else ("lead", "user"), default="lead",
+                           help="user: the Tickets view, which also notifies the lead")
+        if cmd in ("list", "show", "add", "set", "done", "comment", "progress", "stats"):
+            p.add_argument("--json", action="store_true")
+        if cmd in ("add", "set", "done", "comment", "board"):
+            p.add_argument("--queue", type=Path, metavar="FILE", help="the user's private delivery queue")
+        if cmd in ("next", "enqueue", "ack", "implement"):
+            p.add_argument("--queue", type=Path, metavar="FILE", required=True)
+        if cmd in ("enqueue", "ack"):
+            p.add_argument("--kind", choices=(*KINDS, *DECISION_EVENTS, *AWAY_EVENTS) if cmd == "ack" else KINDS, required=True)
+            p.add_argument("--revision", type=revision, required=True)
+        if cmd == "enqueue":
+            p.add_argument("--outcome", choices=OUTCOMES)
+        if cmd == "board":
+            p.add_argument("--done", type=int, default=DONE_SHOWN, metavar="N")
+        if cmd in ("list", "show"):
+            p.add_argument("--with-revision", action="store_true", help="include a revision for conditional set in JSON")
+        if cmd == "list":
+            p.add_argument("--all", action="store_true",
+                           help="include backlog and closed tickets (--json already includes backlog)")
+        if cmd == "done":
+            p.set_defaults(status="done", comment=None)
+    return ap
+
+
+def label_project(root: str) -> None:
+    """Tell the panel about a lead action, without making tickets depend on hc."""
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    try:
+        if not terminal or not (Path(root) / ".git").exists():
+            return
+        result = subprocess.run(["hc", "get", terminal, "--json"], capture_output=True, timeout=1, check=True)
+        info = json.loads(result.stdout)
+        labels = info.get("labels") if isinstance(info, dict) else None
+        if not isinstance(labels, dict) or labels.get("director.role") == "dev":
+            return
+        marker = labels.get("director.marker")
+        if isinstance(marker, str) and marker.startswith("director-lead-"):
+            subprocess.run(["hc", "label", terminal, f"director.project={root}"], capture_output=True, timeout=2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def main(argv: list[str]) -> int:
+    debug = os.environ.get("DIRECTOR_DEBUG")
+    logging.basicConfig(level=logging.DEBUG if debug else logging.WARNING,
+                        format="director-ticket: %(message)s")
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    if terminal:
+        try:
+            home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config" / "herdr-app"))
+            entry = json.loads((home / "data/director/leads.json").read_text(encoding="utf-8")).get(terminal)
+            if isinstance(entry, dict):
+                import runpy
+                runpy.run_path(str(Path(__file__).resolve().with_name("director-dev")))["warn_lead"](entry)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, ImportError):
+            pass  # A warning must never change command output or exit status.
+    args = parser().parse_args(argv)
+    meta = None
+    try:
+        if args.root is None:
+            try:
+                args.root = Path.cwd()
+            except FileNotFoundError:
+                raise ValueError("The current folder no longer exists. Supply --root DIR.") from None
+        if args.cmd == "comment":
+            args.comment = " ".join(args.text)
+        if getattr(args, "comment", None) is not None:
+            args.comment = args.comment.strip()
+            if not 1 <= len(args.comment) <= 4000:
+                raise ValueError("comment must contain 1 to 4000 characters after trimming")
+        root_path = project_root(args.root)
+        if args.cmd == "progress":
+            try:
+                args.dev = branch_slug(args.root)
+            except ValueError:
+                if args.id is None:
+                    raise
+                args.dev = None
+        root = os.path.realpath(root_path)
+        if args.cmd == "ack" and args.kind in AWAY_EVENTS:
+            return ack_away(root, args)
+        meta = Folder.metadata(root_path, create=args.cmd == "add")
+        if args.cmd == "learned":
+            text = meta.read("learned.md") if meta else None
+            sys.stdout.write(text or "")
+            return 0
+        if args.cmd == "decide" and args.action == "list":
+            return read_command(meta, root, args)
+        if args.cmd in ("add", "set", "done", "comment", "progress", "enqueue", "ack", "decide", "implement", "ci"):
+            if meta is None:  # nothing to change: every ticket is unknown
+                if args.cmd == "progress" and args.id is None:
+                    raise ValueError(f"no doing tickets for dev {args.dev}")
+                log.error("unknown ticket: %s", args.id)
+                return 3
+            if args.cmd == "set":
+                if (args.dev_number is not None or args.new_round) and (args.dev is not None or not args.if_dev
+                        or args.if_assignee != "dev" or not args.if_revision or args.if_status not in STATUSES
+                        or args.if_status in CLOSED):
+                    raise Refused("Dev handoff requires a guarded open Dev ticket")
+                if args.dev is not None:
+                    args.dev_number = None if args.dev == "none" else live_dev_number(root, args.dev)
+            # One lock for every writer (the lead's CLI and the view, which calls this CLI too).
+            meta.lock()
+            meta.sweep("tickets.json")
+            code = write_command(meta, root, args)
+            if code == 0 and getattr(args, "by", None) == "lead":
+                meta.close()  # Never wait for hc with the writer lock held.
+                meta = None
+                label_project(root)
+            return code
+        if args.cmd == "next":
+            if meta:
+                meta.lock(exclusive=False)
+            return next_event(meta, root, args)
+        if args.cmd == "board":
+            return board(meta, root, args)
+        return read_command(meta, root, args)
+    except Refused as exc:
+        log.error("%s", exc)
+        return 4
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, (KeyError, TypeError)):
+            report_crash(exc)
+        log.error("%s", exc)
+        return 1
+    finally:
+        if meta:
+            meta.close()
+
+
+def report_crash(error):
+    try:
+        runpy.run_path(str(Path(__file__).resolve().with_name("director-issue")))["crash"](__file__, error)
+    except BaseException:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as exc:
+        report_crash(exc)
+        raise
