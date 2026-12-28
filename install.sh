@@ -89,6 +89,13 @@ for d in "$PAYLOAD"/mods/*/; do
   if [ -n "$saved" ]; then mv "$saved" "$TARGET/mods/chat/config.json"; fi
 done
 
+# ---- 2b. 退役 mod：Agenttrail Map（place=right 会自动占一栏，已不再打包） --------------
+if [ -d "$TARGET/mods/agenttrail" ]; then
+  mkdir -p "$BK/retired"
+  mv "$TARGET/mods/agenttrail" "$BK/retired/agenttrail"
+  say "已把 Agenttrail Map 挪到备份（$BK/retired/agenttrail）"
+fi
+
 # ---- 3. 主题 / 布局 / 池塘角色 -------------------------------------------------------
 say "安装主题 ${THEME}、布局 ${LAYOUT}、池塘角色"
 mkdir -p "$TARGET/themes" "$TARGET/layouts"

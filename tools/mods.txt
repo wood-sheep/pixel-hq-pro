@@ -2,7 +2,6 @@ agent-threads
 agent-usage
 agentflow-pilot
 agents
-agenttrail
 automations
 back-and-forward
 better-icons

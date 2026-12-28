@@ -1,5 +1,9 @@
 # 更新日志
 
+## v1.0.2 — 2026-12-29
+
+- 从包里移除 **Agenttrail Map**（`mods/agenttrail`）：它的 `mod.json` 声明 `place: right`，Herdr 第一次见到就会在布局右侧自动加一栏；主题不需要它。安装脚本遇到旧版残留会把它挪进本次备份（`backups/pixel-hq-pro-<时间>/retired/agenttrail`），并用干净的 `pixel-hq-plus` 布局覆盖，右侧 Map 栏随之消失
+
 ## v1.0.1 — 2026-12-29
 
 Windows 修复（含实机反馈）：
