@@ -267,22 +267,33 @@ export default class HerdrLine extends View {
 
     const cfg = this.config();
     const script = `${appHome()}/mods/ccline/collector.py`;
+    // local patch: Windows usually has `python`/`py`, not `python3`; try what is there.
+    const pyBins = this.pyBin
+      ? [this.pyBin]
+      : appWindow()?.platform === "windows"
+        ? ["python", "python3", "py"]
+        : ["python3", "python"];
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(
-          "python3",
-          [
-            script,
-            "collect",
-            "--targets",
-            JSON.stringify(targetsPayload),
-            "--config",
-            JSON.stringify({ models: cfg.models }),
-          ],
-          { timeout: 6000 }
-        );
-        if (res.code === 0 && res.stdout) {
+        let res = null;
+        for (const bin of pyBins) {
+          res = await exec(
+            bin,
+            [
+              script,
+              "collect",
+              "--targets",
+              JSON.stringify(targetsPayload),
+              "--config",
+              JSON.stringify({ models: cfg.models }),
+            ],
+            { timeout: 6000 }
+          ).catch(() => null);
+          if (!res) continue;
+          if (res.code === 0) { this.pyBin = bin; break; }
+        }
+        if (res && res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           if (parsed?.ok && parsed.agents) {
             this.collected = { ...this.collected, ...parsed.agents };

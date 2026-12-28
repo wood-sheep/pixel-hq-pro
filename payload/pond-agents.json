@@ -1,9 +1,7 @@
 {
   "default": "classic",
   "spaces": {},
-  "agents": {
-    "t9m": "ai-qwen"
-  },
+  "agents": {},
   "sets": {
     "ai-chatgpt": {
       "name": "AI娘·ChatGPT",

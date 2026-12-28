@@ -46,11 +46,14 @@ cd /c/path/to/pixel-hq-pro
 Windows 上需要留意的点：
 
 - 先用 Herdr 打开过一次窗口，让 `%USERPROFILE%\.config\herdr-app` 存在。脚本会把 `%LOCALAPPDATA%\Programs\herdr-app`、`%LOCALAPPDATA%\Programs\herdr-core`、`~/.qwen/bin/qwen`、`~/.minimax-code` 加进本次安装的 `PATH`，用于识别 `herdr-app`、`hc`、Qwen Code 与 MiniMax Code；装在自定义位置时请提前设置 `HERDR_APP_BIN` 或把这些目录加入 `PATH`。
+- Herdr Line（`ccline`）与「全部会话」会自动找可用 Python，并用 PowerShell 的进程表代替 macOS 的 `ps`；不需要手动改 PATH。
 - 汉化脚本需要真实的 Python 3.8+。Windows 的 `python3` 可能是 Microsoft Store 的占位程序，安装脚本会优先测试 `python`，不可用时会跳过汉化并给出提示。
 - 汉化守护使用包内自带的 `install-autostart.ps1`：写入当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（值名 `HerdrChineseWatcher`），后台运行 `pythonw.exe ...\zh_watch.py`。Herdr 每次启动会重写 `frame/` 与自带 mod 的英文源码，守护会在约 1 秒内把中文重新写回；日志在 `<配置目录>\zh-watch.log`。重装前脚本会先停掉旧的 `zh_watch.py` 进程，避免重复驻留。若用 `HERDR_APP_HOME` 指向了非默认配置目录，脚本只应用汉化、不自动注册守护（自启项默认监控 `~/.config/herdr-app`），请手动以目标目录的 `HERDR_APP_HOME` 运行 `pythonw ...\zh_watch.py`。
 - Chat 运行时通过 Node（>= 20）执行 `.mjs` host，`mods/chat/config.json` 会写 Windows 路径（如 `C:/Users/...`）。检测到 Pi 时按上游流程安装 `herdr-chat-lock.ts`；Qwen Code / MiniMax Code 安装在非默认目录时，请在运行安装脚本前加入 `PATH`。
 - 想自动切布局/主题，请先让 Herdr 窗口保持运行再执行安装（脚本会调用 `layout.switch` / `app.theme`）。Herdr 没运行时文件仍会装好，但脚本只能警告并跳过切换；之后启动 Herdr，在布局/主题里手动选 `pixel-hq-plus`（或运行 `herdr-app do layout.switch '{"name":"pixel-hq-plus"}'`、`herdr-app do app.theme '{"name":"pixel-hq-plus"}'`）。Herdr 启动后可能把被改写的自带 mod 目录改名为 `*-edited`，这是它对编辑过的内置 mod 的正常处理；`herdr-app check` 与关键 mod 校验应通过。
 - Pixel HQ 是深色主题。Windows 的“应用浅色模式”会让 `settings().dark` 为 `false`（浅色外观），与当前实际主题无关；AgentTrail 此前因此把整块 Map 画成白底。本包已让 AgentTrail 按实际画布亮度选色；若其它上游 mod 的浅色图标/图表仍随系统外观变化，可在 `<配置目录>\settings.json` 显式加 `"appearance": "dark"` 后重启 Herdr。
+
+- 包里带了 `agenttrail`（**Agenttrail Map**，一个只读的 agent 活动图谱面板）：它的 `mod.json` 声明 `place: right`，Herdr 第一次看到它时会自动在布局右侧加一栏。主题本身不依赖它；不想要就删掉 `<配置目录>\mods\agenttrail` 并把布局里那一栏隐藏/删掉（或重跑本包安装覆盖布局）。
 
 ## 包里有什么
 

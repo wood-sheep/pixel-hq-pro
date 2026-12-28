@@ -1,10 +1,15 @@
 # 更新日志
 
-## 未发布（main）
+## v1.0.1 — 2026-12-29
 
+Windows 修复（含实机反馈）：
+
+- **Herdr Line（ccline）MiniMax / Qwen 适配在 Windows 上不生效**：改为按平台自动选择 Python（Windows 试 `python` / `python3` / `py`，macOS/Linux 试 `python3` / `python`）并缓存成功的那一个；`collector.py` 在 Windows 用 PowerShell 的 `Win32_Process` 表代替 `ps` 做进程树（turn-lease / 父子进程匹配），SQLite 只读 URI 改用 `Path.as_uri()`，mcode 的 `workspace_dir` 按规范化路径比较，命令识别兼容 `\` 与 `.exe/.cmd/.ps1`
+- **「全部会话」在 Windows 不显示**：去掉 macOS-only 的挂载门槛（`main.js` 的 `linkedSessions` 挂载与 `linked-sessions.js` 的 `sessionContext`），脚本调用统一走 `runPython`；`session-history.py` 删除会话的根目录按盘符处理、Qwen 项目 slug 大小写不敏感；Gemini 的 POSIX shell hook 在 Windows 跳过
 - Windows 安装支持（Git Bash）：自动发现默认安装目录下的 `herdr-app` / `hc` / `herdr-chat`，优先使用可用的 `python` 避开 Microsoft Store 的 `python3` 占位程序，并调用 `install-autostart.ps1` 安装/重启 `HerdrChineseWatcher` 汉化守护（重装不重复驻留）
+- AgentTrail：按实际渲染主题的 `canvas` 亮度选择深/浅色板，不再使用仅代表系统外观的 `settings().dark`，修复 Windows 浅色模式下 Pixel HQ 深色主题里的 Map 整块变白（Agenttrail Map 仍保留在包里；它因 `mod.json` 的 `place: right` 会在安装后自动出现在右侧，不需要就把 `mods/agenttrail` 删掉或隐藏该栏）
 - README 增加 Windows 安装注意事项：Git Bash 入口、Python/Node、Chat 路径、汉化守护日志、首次启动 `*-edited` 行为及深色主题外观设置
-- AgentTrail：按实际渲染主题的 `canvas` 亮度选择深/浅色板，不再使用仅代表系统外观的 `settings().dark`，修复 Windows 浅色模式下 Pixel HQ 深色主题里的 Map 整块变白
+
 
 ## v1.0.0 — 2026-12-29
 

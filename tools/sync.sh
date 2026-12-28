@@ -34,7 +34,16 @@ for t in pixel-hq pixel-hq-plus; do
   [ -f "$SRC/layouts/$t.svg" ] && cp "$SRC/layouts/$t.svg" "$DST/layouts/"
 done
 
-cp "$SRC/pond-agents.json" "$DST/"
+# pond-agents.json carries the author's own per-session picks (terminal addresses);
+# ship the sets with an empty mapping so a fresh install starts clean.
+python3 - "$SRC/pond-agents.json" "$DST/pond-agents.json" <<'PY_SANITIZE'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+data = json.load(open(src, encoding="utf-8"))
+data["spaces"] = {}
+data["agents"] = {}
+json.dump(data, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY_SANITIZE
 rsync -a "$SRC/pond-figures/" "$DST/pond-figures/"
 
 echo "sync: payload refreshed from $SRC ($(du -sh "$DST" | cut -f1))"

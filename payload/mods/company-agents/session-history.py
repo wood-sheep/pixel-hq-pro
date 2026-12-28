@@ -229,11 +229,14 @@ def claude_rows(config, desktop_dir, roots):
 def qwen_rows(config, roots):
     projects = config / "projects"
     aliases = {re.sub(r"[^A-Za-z0-9]", "-", str(root)): root for root in roots}
+    # local patch: Windows drive letters differ in case (C: vs c:); compare folded names.
+    folded = {key.lower(): value for key, value in aliases.items()} if os.name == "nt" else aliases
     for store in projects.glob("*"):
         if not store.is_dir():
             continue
-        if not any(store.name == key or store.name.startswith(key + "-")
-                   or (len(key) > 200 and store.name.startswith(key[:200])) for key in aliases):
+        name = store.name.lower() if os.name == "nt" else store.name
+        if not any(name == key or name.startswith(key + "-")
+                   or (len(key) > 200 and name.startswith(key[:200])) for key in folded):
             continue
         for path in (store / "chats").glob("*.jsonl"):
             cli_id = session_uuid(path.stem)
@@ -243,7 +246,7 @@ def qwen_rows(config, roots):
             folder = local_path(sidecar("cwd").get("cwd"))
             if folder is None:
                 recorded = next((found for row in json_lines(path) if (found := local_path(row.get("cwd")))), None)
-                folder = recorded or aliases.get(store.name)
+                folder = recorded or folded.get(name)
             if not folder or not is_in_project(folder, roots):
                 continue
             title = title_text(sidecar("title").get("displayName"))
@@ -908,6 +911,14 @@ def delete_opencode_session(row, home):
 
 def delete_roots():
     # Every project store is keyed by where a session ran; the Trash can take any.
+    if os.name == "nt":
+        # local patch: Windows has drive roots (C:\, D:\), not /Users or /home.
+        roots = set()
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = Path(letter + ":\\")
+            if drive.exists():
+                roots.add(drive)
+        return roots or {Path.cwd().anchor}
     tops = ("Users", "private", "var", "tmp", "opt", "Volumes", "home", "mnt", "srv", "media", "etc", "usr", "root", "Library")
     return {Path("/")} | {Path("/") / top for top in tops if (Path("/") / top).is_dir()}
 

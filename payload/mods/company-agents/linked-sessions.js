@@ -1,6 +1,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, knownAgents, notify, openOverlay, panes, readTextFile, run, spaces, terminals, window, writeTextFile } from "herdr";
+import { runPython } from "./py.js";
 
 // local-patches:minimax-code-v1
 
@@ -38,7 +39,8 @@ function providerOf(agent) {
 }
 
 function sessionContext() {
-  if (checking() || window()?.platform !== "macos") return null;
+  // local patch: sessions are readable on Windows/Linux too (was macOS only).
+  if (checking() || !window()) return null;
   const space = spaces().find((item) => item.active && !item.machine);
   if (!space) return null;
 
@@ -113,12 +115,14 @@ async function findLiveGemini(row, request) {
     if (!details[index] && isLive(candidate.address)) live.push(candidate);
   }
   const args = { cliId: row.cliId, folder: row.folder, focused: request.focused, live };
-  const result = await exec("python3", ["-B", scannerPath(), "--gemini-live", JSON.stringify(args)], { timeout: 2500 });
+  const result = await runPython(["-B", scannerPath(), "--gemini-live", JSON.stringify(args)], { timeout: 2500 });
   if (result.code !== 0) throw new Error("Could not check open Gemini sessions");
   return JSON.parse(result.stdout);
 }
 
 export async function setupGeminiSessionHook() {
+  // local patch: the hook is a POSIX shell command and printenv is Unix-only.
+  if (window()?.platform === "windows") return;
   try {
     const result = await exec("printenv", ["GEMINI_CLI_HOME"], { timeout: 2000 });
     const customHome = result.code === 0 ? result.stdout.replace(/\r?\n$/, "") : "";
@@ -175,7 +179,7 @@ export class SessionHistory {
       try {
         const live = (await Promise.all(request.candidates.map(liveDetails))).filter(Boolean);
         const args = { folders: request.folders, focused: request.focused, live };
-        const result = await exec("python3", ["-B", scannerPath(), JSON.stringify(args)], { timeout: 7500 });
+        const result = await runPython(["-B", scannerPath(), JSON.stringify(args)], { timeout: 7500 });
         if (result.code !== 0) throw new Error("Could not load saved sessions");
         const rows = JSON.parse(result.stdout);
         if (currentKey() !== key) return;

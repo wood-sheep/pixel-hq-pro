@@ -310,6 +310,14 @@ def estimate_cost_usd(input_tokens, cache_read, cache_write, output_tokens, inpu
     return round(usd, 4) if usd > 0 else None
 
 
+def norm_path(value):
+    """Comparable directory key: separators and case folded the way this OS does it."""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.expanduser(str(value))))
+    except (OSError, ValueError, TypeError):
+        return str(value or "")
+
+
 class ProcessIndex:
     """Single-pass process table snapshot for mapping terminal PIDs to running agents."""
 
@@ -326,6 +334,9 @@ class ProcessIndex:
 
     @staticmethod
     def _capture():
+        # local patch: Windows has no ps; PowerShell's CIM table stands in for it.
+        if os.name == "nt":
+            return ProcessIndex._capture_windows()
         out = []
         try:
             proc = subprocess.run(
@@ -347,6 +358,46 @@ class ProcessIndex:
         except (OSError, subprocess.TimeoutExpired):
             pass
         return out
+
+    @staticmethod
+    def _capture_windows():
+        """Process table on Windows: PowerShell Get-CimInstance (wmic is gone from Win11)."""
+        script = (
+            "Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,ParentProcessId,CommandLine | "
+            "ConvertTo-Json -Compress -Depth 2"
+        )
+        for exe in ("powershell", "pwsh"):
+            try:
+                proc = subprocess.run(
+                    [exe, "-NoProfile", "-NonInteractive", "-Command", script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8.0,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode != 0 or not (proc.stdout or "").strip():
+                continue
+            try:
+                data = json.loads(proc.stdout)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                data = [data]
+            rows = []
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                pid = item.get("ProcessId")
+                ppid = item.get("ParentProcessId")
+                if isinstance(pid, int) and isinstance(ppid, int):
+                    rows.append((pid, ppid, item.get("CommandLine") or ""))
+            if rows:
+                return rows
+        return []
 
     def family_pids(self, seed_pid):
         """Return ordered candidate PIDs: seed, descendants (BFS), and bounded shell ancestors."""
@@ -634,7 +685,10 @@ def detect_adapter(target, proc_index):
     # Inspect live process family commands when wrapper / shell hides the program name
     pid = int(target.get("pid") or 0)
     for cand in proc_index.family_pids(pid):
-        cmd = (proc_index.commands.get(cand) or "").lower()
+        # local patch: Windows command lines use "\" and .exe/.cmd/.ps1 suffixes.
+        cmd = (proc_index.commands.get(cand) or "").lower().replace("\\", "/")
+        for ext in (".exe", ".cmd", ".bat", ".ps1"):
+            cmd = cmd.replace(ext, "")
         if "/devin" in cmd or cmd.startswith("devin "):
             return "devin"
         if "/claude" in cmd or cmd.startswith("claude ") or cmd == "claude":
@@ -1689,7 +1743,7 @@ def _collect_mcode_sqlite(home, db_path, target, proc_index, custom_rules):
 
     con = None
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        con = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
         con.execute("PRAGMA query_only=ON")
 
         session_id = None
@@ -1715,6 +1769,22 @@ def _collect_mcode_sqlite(home, db_path, target, proc_index, custom_rules):
             ).fetchone()
             if row:
                 session_id = row[0]
+        # local patch: Windows casing / slash direction can differ between Herdr's cwd
+        # and the workspace recorded in the ledger; compare normalised paths.
+        if not session_id and cwd:
+            want = norm_path(cwd)
+            try:
+                candidates = con.execute(
+                    "SELECT session_id, workspace_dir FROM local_runtime_sessions "
+                    "WHERE archived=0 AND visibility='visible' "
+                    "ORDER BY updated_at_ms DESC LIMIT 200"
+                ).fetchall()
+            except sqlite3.Error:
+                candidates = []
+            for sid, ws in candidates:
+                if isinstance(ws, str) and ws and norm_path(ws) == want:
+                    session_id = sid
+                    break
         # 3. Proven mcode runtime in this terminal: most recent live session
         if not session_id and pid:
             for active_pid in mcode_active_pids(home):

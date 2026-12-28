@@ -10,6 +10,7 @@ import { scene, sceneLayout, yHorizon } from "./scene.js";
 import { Editor } from "./editor.js";
 import { checkPixelHqUpdate, executePixelHqUpdate, getPixelHqChangelog, readInstalledRelease, restorePixelHqUpdate } from "./updater.js";
 import { snapshot, clashes, hire, agentTaskArgv } from "./crew.js";
+import { runPython } from "./py.js";
 
 // The figure editor, as a dialog; `space` opens it on that space's pick and
 // `agent` (a terminal address) on that session's own pick (local patch).
@@ -1240,7 +1241,7 @@ export default class Agents extends View {
     }
     let report = null;
     try {
-      const result = await exec("python3", ["-B", appHome() + "/mods/company-agents/session-history.py", "--delete", rowId], { timeout: 9000 });
+      const result = await runPython(["-B", appHome() + "/mods/company-agents/session-history.py", "--delete", rowId], { timeout: 9000 });
       report = JSON.parse(result.stdout || "null");
     } catch { report = null; }
     if (report?.ok) {
@@ -2232,7 +2233,8 @@ export default class Agents extends View {
 
     // Mount the optional All sessions panel from render, where the view instance and window() are ready:
     // init() can run before window() exists or be stranded by a hot reload.
-    if (!this.linkedSessions && !checking() && window()?.platform === "macos" && !this._lsLoading) {
+    // local patch: the All sessions panel also mounts on Windows/Linux.
+    if (!this.linkedSessions && !checking() && window() && !this._lsLoading) {
       this._lsLoading = true;
       cx.spawn(async (cx) => {
         try {
