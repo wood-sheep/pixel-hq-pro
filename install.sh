@@ -22,6 +22,8 @@ THEME="pixel-hq-plus"
 DO_CHAT=1
 DO_ZH=1
 DO_ACTIVATE=1
+WIN=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1 ;; esac
 
 say()  { printf 'pixel-hq-pro: %s\n' "$*"; }
 warn() { printf 'pixel-hq-pro: %s\n' "$*" >&2; }
@@ -40,6 +42,21 @@ done
 
 [ -d "$PAYLOAD/mods" ] || die "找不到 payload（要把整个包解压后再运行 install.sh）"
 [ -d "$TARGET" ] || die "找不到 Herdr 配置目录：${TARGET}（先打开一次 Herdr，或用 HERDR_APP_HOME 指定）"
+
+# Windows (Git Bash): Herdr app/core and agent launchers live outside the default PATH.
+# Make them discoverable for Chat agent detection, activation and the post-install checks.
+if [ "$WIN" = 1 ]; then
+  WIN_LOCAL="$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")"
+  for d in "$WIN_LOCAL/Programs/herdr-app" "$WIN_LOCAL/Programs/herdr-core" \
+           "$HOME/.qwen/bin/qwen" "$HOME/.minimax-code"; do
+    [ -d "$d" ] && PATH="$d:$PATH"
+  done
+  export PATH
+  if [ -z "${HERDR_APP_BIN:-}" ] && command -v herdr-app >/dev/null 2>&1; then
+    HERDR_APP_BIN="$(command -v herdr-app)"
+    export HERDR_APP_BIN
+  fi
+fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BK="$TARGET/backups/pixel-hq-pro-$STAMP"
@@ -127,8 +144,19 @@ if [ "$DO_ZH" = 1 ] && [ -d "$HERE/vendor/herdr-app-zh" ]; then
   say "安装界面汉化层到 ${ZH_DIR}"
   mkdir -p "$ZH_DIR"
   cp -R "$HERE/vendor/herdr-app-zh/." "$ZH_DIR/"
-  if command -v python3 >/dev/null 2>&1; then
-    HERDR_APP_HOME="$TARGET" python3 "$ZH_DIR/src/apply_zh.py" >/dev/null 2>&1 || warn "汉化应用脚本报错（见 python3 ${ZH_DIR}/src/apply_zh.py）"
+  # On Windows, python3 often resolves to the Microsoft Store stub. Prefer a
+  # working interpreter (usually python.exe) instead of trusting the name alone.
+  PY=""
+  PY_NAMES="python3 python"
+  [ "$WIN" = 1 ] && PY_NAMES="python python3 py"
+  for c in $PY_NAMES; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+      PY="$c"
+      break
+    fi
+  done
+  if [ -n "$PY" ]; then
+    HERDR_APP_HOME="$TARGET" "$PY" "$ZH_DIR/src/apply_zh.py" >/dev/null 2>&1 || warn "汉化应用脚本报错（见 ${PY} ${ZH_DIR}/src/apply_zh.py）"
     if [ "$(uname -s)" = "Darwin" ]; then
       PLIST="$HOME/Library/LaunchAgents/io.github.herdr-app-zh.plist"
       mkdir -p "$HOME/Library/LaunchAgents"
@@ -165,11 +193,27 @@ PLIST_EOF
         || launchctl load -w "$PLIST" >/dev/null 2>&1 \
         || warn "没能启动汉化守护（launchd），需要时手动跑：python3 ${ZH_DIR}/src/zh_watch.py"
       say "汉化守护已设为登录自启（launchd：io.github.herdr-app-zh）"
+    elif [ "$WIN" = 1 ]; then
+      PS1="$ZH_DIR/scripts/install-autostart.ps1"
+      if [ "$TARGET" != "$HOME/.config/herdr-app" ]; then
+        say "自定义 HERDR_APP_HOME：跳过 Windows 登录自启（请用目标目录的 HERDR_APP_HOME 手动运行 pythonw \"$(cygpath -w "$ZH_DIR/src/zh_watch.py")\"）"
+      elif command -v powershell.exe >/dev/null 2>&1; then
+        WIN_PS1="$(cygpath -w "$PS1")"
+        # Re-running the installer must not leave a second pythonw watcher behind.
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WIN_PS1" -Uninstall >/dev/null 2>&1 || true
+        if powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WIN_PS1" >/dev/null 2>&1; then
+          say "汉化守护已设为登录自启（Windows：HKCU Run / HerdrChineseWatcher）"
+        else
+          warn "没能启动汉化守护（Windows），需要时手动运行：pythonw \"$(cygpath -w "$ZH_DIR/src/zh_watch.py")\""
+        fi
+      else
+        warn "找不到 powershell.exe，跳过汉化自启；需要时手动运行：pythonw \"$(cygpath -w "$ZH_DIR/src/zh_watch.py")\""
+      fi
     else
       say "非 macOS：需要常驻汉化请自行运行 python3 ${ZH_DIR}/src/zh_watch.py（或参考 vendor/herdr-app-zh/scripts 里的 service 文件）"
     fi
   else
-    warn "缺 python3，跳过界面汉化（装了 python3 后再跑：HERDR_APP_HOME=${TARGET} python3 ${ZH_DIR}/src/apply_zh.py）"
+    warn "缺可用的 Python 3.8+，跳过界面汉化（装好后再跑：HERDR_APP_HOME=${TARGET} python3 ${ZH_DIR}/src/apply_zh.py）"
   fi
 fi
 

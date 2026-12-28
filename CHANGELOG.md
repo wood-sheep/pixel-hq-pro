@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布（main）
+
+- Windows 安装支持（Git Bash）：自动发现默认安装目录下的 `herdr-app` / `hc` / `herdr-chat`，优先使用可用的 `python` 避开 Microsoft Store 的 `python3` 占位程序，并调用 `install-autostart.ps1` 安装/重启 `HerdrChineseWatcher` 汉化守护（重装不重复驻留）
+- README 增加 Windows 安装注意事项：Git Bash 入口、Python/Node、Chat 路径、汉化守护日志、首次启动 `*-edited` 行为及深色主题外观设置
+- AgentTrail：按实际渲染主题的 `canvas` 亮度选择深/浅色板，不再使用仅代表系统外观的 `settings().dark`，修复 Windows 浅色模式下 Pixel HQ 深色主题里的 Map 整块变白
+
 ## v1.0.0 — 2026-12-29
 
 首个打包版本：

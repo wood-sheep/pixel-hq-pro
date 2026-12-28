@@ -4,7 +4,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, exec, focused, home, layout, nextCommand, panes, props, run, settings, setShared, shared, spaces } from "herdr";
+import { appHome, exec, focused, home, layout, nextCommand, panes, props, run, settings, setShared, shared, spaces, theme } from "herdr";
 import * as fs from "fs/promises";
 import { Feed, POLL_MS, PORT_BASE, focusFolder, repoName } from "./feed.js";
 import { REGION_HEAD, REGION_X, REGION_Y, ago, boardEdges, boardLayout, cardAgents, cardAge, cardCommits, cardLine, hostOf, inferredNote, kids, liveCard, openingCard, statusLabel, taskDetails, taskIsOpen, touched } from "./graph.js";
@@ -36,7 +36,16 @@ const MARK = { claude: "claude", codex: "codex", chatgpt: "codex", openai: "code
 const SOURCE = { hook: "hooks", "claude-log": "local log", "codex-log": "local log", "hook+claude-log": "hooks + log" };
 
 const own = (table, key) => (Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined); // a name from Map is never a built-in key
-const lit = () => settings()?.dark === false;
+// settings().dark is the app appearance (the OS light/dark mode, or the person's
+// appearance), not the lightness of the theme that is actually on screen. Pixel
+// HQ is dark on a light-mode Windows, so follow the rendered canvas instead.
+const lit = () => {
+  const m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(theme()?.canvas ?? theme()?.background ?? "");
+  if (!m) return settings()?.dark === false;
+  const rgb = parseInt(m[1], 16);
+  const luminance = 0.2126 * ((rgb >> 16) & 255) + 0.7152 * ((rgb >> 8) & 255) + 0.0722 * (rgb & 255);
+  return luminance >= 140;
+};
 const shortPath = (p) => { const h = home(); return h && p?.startsWith(`${h}/`) ? `~${p.slice(h.length)}` : p ?? ""; };
 const hasCards = (b) => Boolean(b?.plan.some((n) => n.level === "component"));
 const inferred = (b) => Boolean(b?.derived && hasCards(b));

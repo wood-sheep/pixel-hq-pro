@@ -32,6 +32,26 @@ bash pixel-hq-pro/install.sh
 
 装之前会把要覆盖的东西备份到 `<配置目录>/backups/pixel-hq-pro-<时间>/`，回滚就是把里面的 `mods/`、`themes/`、`layouts/`、`pond-*` 拷回配置目录。
 
+### Windows（Git Bash）
+
+已在 Windows + Git Bash 实装验证（Herdr app **0.1.21** / herdr-core **0.1.23** / Python 3.10.11 / Node 24.19.0）。`curl ... | bash` 是 macOS/Linux 的写法，Windows 请下载 Release 的 `pixel-hq-pro.tar.gz`，解压后在 **Git for Windows 的 Bash** 里运行：
+
+```sh
+cd /c/path/to/pixel-hq-pro
+./install.sh
+```
+
+注意用 Git 自带的 `bash.exe`（例如 `C:\Program Files\Git\bin\bash.exe`），不要用 `C:\Windows\System32\bash.exe`，后者可能只是未安装发行版的 WSL 启动器。
+
+Windows 上需要留意的点：
+
+- 先用 Herdr 打开过一次窗口，让 `%USERPROFILE%\.config\herdr-app` 存在。脚本会把 `%LOCALAPPDATA%\Programs\herdr-app`、`%LOCALAPPDATA%\Programs\herdr-core`、`~/.qwen/bin/qwen`、`~/.minimax-code` 加进本次安装的 `PATH`，用于识别 `herdr-app`、`hc`、Qwen Code 与 MiniMax Code；装在自定义位置时请提前设置 `HERDR_APP_BIN` 或把这些目录加入 `PATH`。
+- 汉化脚本需要真实的 Python 3.8+。Windows 的 `python3` 可能是 Microsoft Store 的占位程序，安装脚本会优先测试 `python`，不可用时会跳过汉化并给出提示。
+- 汉化守护使用包内自带的 `install-autostart.ps1`：写入当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（值名 `HerdrChineseWatcher`），后台运行 `pythonw.exe ...\zh_watch.py`。Herdr 每次启动会重写 `frame/` 与自带 mod 的英文源码，守护会在约 1 秒内把中文重新写回；日志在 `<配置目录>\zh-watch.log`。重装前脚本会先停掉旧的 `zh_watch.py` 进程，避免重复驻留。若用 `HERDR_APP_HOME` 指向了非默认配置目录，脚本只应用汉化、不自动注册守护（自启项默认监控 `~/.config/herdr-app`），请手动以目标目录的 `HERDR_APP_HOME` 运行 `pythonw ...\zh_watch.py`。
+- Chat 运行时通过 Node（>= 20）执行 `.mjs` host，`mods/chat/config.json` 会写 Windows 路径（如 `C:/Users/...`）。检测到 Pi 时按上游流程安装 `herdr-chat-lock.ts`；Qwen Code / MiniMax Code 安装在非默认目录时，请在运行安装脚本前加入 `PATH`。
+- 想自动切布局/主题，请先让 Herdr 窗口保持运行再执行安装（脚本会调用 `layout.switch` / `app.theme`）。Herdr 没运行时文件仍会装好，但脚本只能警告并跳过切换；之后启动 Herdr，在布局/主题里手动选 `pixel-hq-plus`（或运行 `herdr-app do layout.switch '{"name":"pixel-hq-plus"}'`、`herdr-app do app.theme '{"name":"pixel-hq-plus"}'`）。Herdr 启动后可能把被改写的自带 mod 目录改名为 `*-edited`，这是它对编辑过的内置 mod 的正常处理；`herdr-app check` 与关键 mod 校验应通过。
+- Pixel HQ 是深色主题。Windows 的“应用浅色模式”会让 `settings().dark` 为 `false`（浅色外观），与当前实际主题无关；AgentTrail 此前因此把整块 Map 画成白底。本包已让 AgentTrail 按实际画布亮度选色；若其它上游 mod 的浅色图标/图表仍随系统外观变化，可在 `<配置目录>\settings.json` 显式加 `"appearance": "dark"` 后重启 Herdr。
+
 ## 包里有什么
 
 | 组件 | 说明 |
@@ -42,14 +62,14 @@ bash pixel-hq-pro/install.sh
 | **Herdr Line** | `ccline` 状态栏（模型 / 上下文 / 缓存 / 额度 / 目录等），含 Qwen Code、MiniMax Code 适配 |
 | **Chat** | [herdr-chat](https://github.com/ChmaraX/herdr-chat) 0.8.0（`chat`、`chat-agents`、`chat-menu`、`chat-side`、`new-chat`）+ 本机定制：长思考/工具输出折叠、阅读列居中、轮次分隔线与消息头（MiniMax 标 + 时间）、「执行过程」胶囊、自绘表格（行 hover + 复制）、圆形回底部按钮等；运行时会装到 `~/.local/share/pixel-hq-pro/herdr-chat` |
 | **AgentFlow** | `agentflow-pilot` 任务工作台（需要本机的 agentflow-mvp 项目位于 `~/Documents/code/工作流/agentflow-mvp`；缺它时其余功能不受影响） |
-| **界面汉化** | [herdr-app-zh](https://github.com/xinchesama/herdr-app-zh)：把 Herdr 自带 `mods/`、`frame/` 的文案翻成中文，并装好 macOS launchd 守护（`io.github.herdr-app-zh`）在 Herdr 每次重写文件后重新应用 |
+| **界面汉化** | [herdr-app-zh](https://github.com/xinchesama/herdr-app-zh)：把 Herdr 自带 `mods/`、`frame/` 的文案翻成中文，并装好守护（macOS launchd `io.github.herdr-app-zh`；Windows 用 HKCU Run `HerdrChineseWatcher`）在 Herdr 每次重写文件后重新应用 |
 | **池塘角色** | `pond-agents.json` + `pond-figures/`（AI 娘等角色形象，可在「角色形象」里按会话选择） |
 | **其它 mods** | 文件树/编辑器/搜索/差异/选择器/提示框/自动化/用量等共 80 个（完整清单见 `tools/mods.txt`） |
 
 ## 依赖
 
 - Herdr app 0.1.x（本包在 **0.1.21** / herdr-core **0.1.23** 上验证）、命令行 `herdr-app`
-- `python3`（界面汉化层）
+- Python 3.8+（界面汉化层；Windows 上是 `python`，macOS/Linux 通常为 `python3`）
 - 可选：`node`（Chat 运行时）、可用的 agent 命令（`claude`、`qwen`、`mcode`、`pi` …——Chat / 状态栏会自动识别 PATH 里有的）
 
 ## 目录结构
