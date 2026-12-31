@@ -958,6 +958,11 @@ def delete_session(row_id, home):
 # local-patches:minimax-code-v1
 
 if __name__ == "__main__":
+    # Windows consoles default to a legacy code page; the mod reads UTF-8 JSON.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     home = Path.home()
     if sys.argv[1] == "--gemini-start":
         if address := os.environ.get("HC_TERMINAL_ID"):
