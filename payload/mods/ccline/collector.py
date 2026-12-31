@@ -2014,6 +2014,11 @@ def cmd_collect(argv):
     parser.add_argument("--config", default="{}", help="Optional user config JSON")
     parser.add_argument("--home", type=Path, help="Override user home directory (for testing)")
     args = parser.parse_args(argv)
+    # Windows consoles default to a legacy code page; the mod reads UTF-8 JSON.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
     home = (args.home or Path.home()).expanduser().resolve()
     root_dir = runtime_root(home)

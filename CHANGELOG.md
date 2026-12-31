@@ -4,6 +4,11 @@
 
 - docs：按 v1.0.2 实机画面重新拍摄并替换 `docs/screenshots/` 三张界面截图：总览、Qwen Code 在 herdr-chat 中的完整两轮对话（Markdown 表格、Python 代码块、5 次工具调用的执行过程）、汉化外观设置；README 说明同步改为移除 AgentTrail 右栏后的全宽工作区
 
+## v1.0.3 — 2027-01-01
+
+- **Herdr Line（ccline）现在会为「添加的机器」上的空间采集上下文**：以前只要当前 space 属于远程机器（`space.machine` 非空）就直接跳过采集，只剩 Herdr 实时元数据。现在首次进入该空间时用 `hc file write` 把 `collector.py` 同步到那台机器的 `~/.herdr-line/collector.py`，之后通过 herdr 的 `exec(..., { on: machine })` 在那台机器上运行采集器（自动试 `python` / `python3` / `py`），把上下文用量、模型、缓存、成本并入 `ccline.snapshot`；机器没有 Python 时优雅退回 Herdr 元数据
+- `collector.py` 输出强制 UTF-8（`sys.stdout.reconfigure`）：修复远程 Windows 控制台默认代码页导致中文会话标题乱码的问题（如「调研造梦西游开源资源」）
+
 ## v1.0.2 — 2026-12-29
 
 - 从包里移除 **Agenttrail Map**（`mods/agenttrail`）：它的 `mod.json` 声明 `place: right`，Herdr 第一次见到就会在布局右侧自动加一栏；主题不需要它。安装脚本遇到旧版残留会把它挪进本次备份（`backups/pixel-hq-pro-<时间>/retired/agenttrail`），并用干净的 `pixel-hq-plus` 布局覆盖，右侧 Map 栏随之消失

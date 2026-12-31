@@ -246,10 +246,34 @@ export default class HerdrLine extends View {
     };
   }
 
+  // Ship this mod's collector to an added machine once, then reuse the path
+  // returned by `hc file write --json`. Called from poll() for remote spaces.
+  async ensureRemoteCollector(machine, script) {
+    this.remoteCollector = this.remoteCollector || {};
+    const cur = this.remoteCollector[machine];
+    const now = Date.now();
+    if (cur?.path) return cur.path;
+    if (cur && now - (cur.at || 0) < 30000) return null;
+    const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+    const cmd = `PATH="$HOME/.local/bin:$PATH" hc file write --json --on ${q(machine)} .herdr-line/collector.py < ${q(script)}`;
+    const res = await exec("sh", ["-c", cmd], { timeout: 8000 }).catch(() => null);
+    if (!res || res.code !== 0) {
+      this.remoteCollector[machine] = { at: now };
+      return null;
+    }
+    let path = ".herdr-line/collector.py";
+    try {
+      const parsed = JSON.parse(res.stdout || "{}");
+      if (parsed?.path) path = String(parsed.path);
+    } catch {}
+    this.remoteCollector[machine] = { path, at: now };
+    return path;
+  }
+
   poll(cx) {
     if (this.busy || checking()) return;
     const sc = this.spaceContext();
-    if (sc.space?.machine) return; // Remote SSH spaces use live Herdr metadata without local DB reads
+    const machine = sc.space?.machine || null; // set for spaces on an added machine
 
     const candidates = sc.spaceAgents.length > 0 ? sc.spaceAgents : sc.target ? [sc.target] : [];
     if (candidates.length === 0) return;
@@ -268,30 +292,43 @@ export default class HerdrLine extends View {
     const cfg = this.config();
     const script = `${appHome()}/mods/ccline/collector.py`;
     // local patch: Windows usually has `python`/`py`, not `python3`; try what is there.
-    const pyBins = this.pyBin
-      ? [this.pyBin]
-      : appWindow()?.platform === "windows"
-        ? ["python", "python3", "py"]
-        : ["python3", "python"];
+    const pyBins = machine
+      ? this.remotePyBin?.[machine]
+        ? [this.remotePyBin[machine]]
+        : ["python", "python3", "py"]
+      : this.pyBin
+        ? [this.pyBin]
+        : appWindow()?.platform === "windows"
+          ? ["python", "python3", "py"]
+          : ["python3", "python"];
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
+        let runScript = script;
+        if (machine) {
+          runScript = await this.ensureRemoteCollector(machine, script);
+          if (!runScript) return;
+        }
         let res = null;
         for (const bin of pyBins) {
           res = await exec(
             bin,
             [
-              script,
+              runScript,
               "collect",
               "--targets",
               JSON.stringify(targetsPayload),
               "--config",
               JSON.stringify({ models: cfg.models }),
             ],
-            { timeout: 6000 }
+            machine ? { on: machine, timeout: 8000 } : { timeout: 6000 }
           ).catch(() => null);
           if (!res) continue;
-          if (res.code === 0) { this.pyBin = bin; break; }
+          if (res.code === 0) {
+            if (machine) (this.remotePyBin = this.remotePyBin || {})[machine] = bin;
+            else this.pyBin = bin;
+            break;
+          }
         }
         if (res && res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);

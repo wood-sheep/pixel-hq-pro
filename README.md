@@ -76,6 +76,7 @@ Windows 上需要留意的点：
 
 - 先用 Herdr 打开过一次窗口，让 `%USERPROFILE%\.config\herdr-app` 存在。脚本会把 `%LOCALAPPDATA%\Programs\herdr-app`、`%LOCALAPPDATA%\Programs\herdr-core`、`~/.qwen/bin/qwen`、`~/.minimax-code` 加进本次安装的 `PATH`，用于识别 `herdr-app`、`hc`、Qwen Code 与 MiniMax Code；装在自定义位置时请提前设置 `HERDR_APP_BIN` 或把这些目录加入 `PATH`。
 - Herdr Line（`ccline`）与「全部会话」会自动找可用 Python，并用 PowerShell 的进程表代替 macOS 的 `ps`；不需要手动改 PATH。
+- Herdr Line 支持「添加的机器」（`hc machine add`）上的空间：首次进入远程空间时用 `hc file write` 把 `collector.py` 同步到那台机器的 `~/.herdr-line/`，再通过 herdr 远程 `exec` 采集上下文统计；那台机器需要有可用的 Python（`python` / `python3` / `py`），没有时自动退回 Herdr 实时元数据。
 - 汉化脚本需要真实的 Python 3.8+。Windows 的 `python3` 可能是 Microsoft Store 的占位程序，安装脚本会优先测试 `python`，不可用时会跳过汉化并给出提示。
 - 汉化守护使用包内自带的 `install-autostart.ps1`：写入当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（值名 `HerdrChineseWatcher`），后台运行 `pythonw.exe ...\zh_watch.py`。Herdr 每次启动会重写 `frame/` 与自带 mod 的英文源码，守护会在约 1 秒内把中文重新写回；日志在 `<配置目录>\zh-watch.log`。重装前脚本会先停掉旧的 `zh_watch.py` 进程，避免重复驻留。若用 `HERDR_APP_HOME` 指向了非默认配置目录，脚本只应用汉化、不自动注册守护（自启项默认监控 `~/.config/herdr-app`），请手动以目标目录的 `HERDR_APP_HOME` 运行 `pythonw ...\zh_watch.py`。
 - Chat 运行时通过 Node（>= 20）执行 `.mjs` host，`mods/chat/config.json` 会写 Windows 路径（如 `C:/Users/...`）。检测到 Pi 时按上游流程安装 `herdr-chat-lock.ts`；Qwen Code / MiniMax Code 安装在非默认目录时，请在运行安装脚本前加入 `PATH`。
@@ -89,7 +90,7 @@ Windows 上需要留意的点：
 | **布局** | `layouts/pixel-hq-plus.json`（主推：左侧像素工位侧栏 + 全宽工作区）、`layouts/pixel-hq.json`（经典 Pixel HQ 布局） |
 | **主题** | `themes/pixel-hq-plus.json`、`themes/pixel-hq.json`（Catppuccin 系配色） |
 | **Pixel HQ 改造** | `company-*` 系列：工程楼层（像素员工）、空间/本机线路、用量、品牌、标签页、面板头、菜单、Toast 等，带中文文案与折叠/对齐/选中态等本地改动 |
-| **Herdr Line** | `ccline` 状态栏（模型 / 上下文 / 缓存 / 额度 / 目录等），含 Qwen Code、MiniMax Code 适配 |
+| **Herdr Line** | `ccline` 状态栏（模型 / 上下文 / 缓存 / 额度 / 目录等），含 Qwen Code、MiniMax Code 适配，并支持「添加的机器」上的远程空间 |
 | **Chat** | [herdr-chat](https://github.com/ChmaraX/herdr-chat) 0.8.0（`chat`、`chat-agents`、`chat-menu`、`chat-side`、`new-chat`）+ 本机定制：长思考/工具输出折叠、阅读列居中、轮次分隔线与消息头（MiniMax 标 + 时间）、「执行过程」胶囊、自绘表格（行 hover + 复制）、圆形回底部按钮等；运行时会装到 `~/.local/share/pixel-hq-pro/herdr-chat` |
 | **AgentFlow** | `agentflow-pilot` 任务工作台（需要本机的 agentflow-mvp 项目位于 `~/Documents/code/工作流/agentflow-mvp`；缺它时其余功能不受影响） |
 | **界面汉化** | [herdr-app-zh](https://github.com/xinchesama/herdr-app-zh)：把 Herdr 自带 `mods/`、`frame/` 的文案翻成中文，并装好守护（macOS launchd `io.github.herdr-app-zh`；Windows 用 HKCU Run `HerdrChineseWatcher`）在 Herdr 每次重写文件后重新应用 |
